@@ -82,6 +82,7 @@ interface StudioWorkspaceProps {
   onSwitchTemplate: (type: 'nsclc' | 'tnbc' | 'myeloma') => void;
   onUploadFile?: (file: File) => void;
   onApplyAmendment?: (amendmentId: string) => Promise<void>;
+  onProtocolUpdated?: (updatedProtocol: ClinicalProtocol) => void | Promise<void>;
   onUnauthorized?: () => void;
   appliedAmendmentIds?: string[];
   auditEvents?: AuditEvent[];
@@ -125,6 +126,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
   onSwitchTemplate,
   onUploadFile,
   onApplyAmendment,
+  onProtocolUpdated,
   onUnauthorized,
   appliedAmendmentIds = [],
   auditEvents = [],
@@ -156,6 +158,110 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
   const [exportPdfLoading, setExportPdfLoading] = useState<boolean>(false);
   const [exportPdfError, setExportPdfError] = useState<string | null>(null);
   const [showOptimizerModal, setShowOptimizerModal] = useState<boolean>(false);
+  const [showCriteriaVerifyEditor, setShowCriteriaVerifyEditor] = useState<boolean>(false);
+  const [verifyDraftProtoId, setVerifyDraftProtoId] = useState<string>('');
+  const [draftMinEgfr, setDraftMinEgfr] = useState<string>('');
+  const [draftMaxEcog, setDraftMaxEcog] = useState<string>('');
+  const [draftMinAge, setDraftMinAge] = useState<string>('');
+  const [draftMaxAge, setDraftMaxAge] = useState<string>('');
+  const [draftMaxPriorLines, setDraftMaxPriorLines] = useState<string>('');
+  const [draftCnsRule, setDraftCnsRule] = useState<'unspecified' | 'allow_stable' | 'exclude_all'>('unspecified');
+  const [draftVerifyNotes, setDraftVerifyNotes] = useState<string>('');
+  const [verifySaving, setVerifySaving] = useState<boolean>(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verifySuccessMsg, setVerifySuccessMsg] = useState<string | null>(null);
+
+  const openVerifyEditor = useCallback(() => {
+    const sf = protocol.eligibility?.structured_filters ?? {};
+    setVerifyDraftProtoId(protocol.protocol_id);
+    setDraftMinEgfr(typeof sf.min_egfr === 'number' ? String(sf.min_egfr) : '');
+    setDraftMaxEcog(typeof sf.max_ecog === 'number' ? String(sf.max_ecog) : '');
+    setDraftMinAge(typeof sf.min_age === 'number' ? String(sf.min_age) : '');
+    setDraftMaxAge(typeof sf.max_age === 'number' ? String(sf.max_age) : '');
+    setDraftMaxPriorLines(typeof sf.max_prior_lines === 'number' ? String(sf.max_prior_lines) : '');
+    if (typeof sf.allow_stable_brain_mets === 'boolean') {
+      setDraftCnsRule(sf.allow_stable_brain_mets ? 'allow_stable' : 'exclude_all');
+    } else {
+      setDraftCnsRule('unspecified');
+    }
+    setDraftVerifyNotes('');
+    setVerifyError(null);
+    setVerifySuccessMsg(null);
+    setShowCriteriaVerifyEditor(true);
+  }, [protocol]);
+
+  const handleSaveVerifiedCriteria = async () => {
+    if (verifySaving) return;
+    setVerifySaving(true);
+    setVerifyError(null);
+    setVerifySuccessMsg(null);
+    try {
+      const nextFilters: Record<string, unknown> = {
+        ...(protocol.eligibility?.structured_filters ?? {}),
+      };
+      const setNumeric = (key: string, raw: string, parser: (v: string) => number) => {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+          delete nextFilters[key];
+          return;
+        }
+        const parsed = parser(trimmed);
+        if (!Number.isFinite(parsed)) {
+          throw new Error(`Invalid numeric value for ${key}: "${trimmed}"`);
+        }
+        nextFilters[key] = parsed;
+      };
+      setNumeric('min_egfr', draftMinEgfr, Number);
+      setNumeric('max_ecog', draftMaxEcog, (v) => parseInt(v, 10));
+      setNumeric('min_age', draftMinAge, (v) => parseInt(v, 10));
+      setNumeric('max_age', draftMaxAge, (v) => parseInt(v, 10));
+      setNumeric('max_prior_lines', draftMaxPriorLines, (v) => parseInt(v, 10));
+
+      if (draftCnsRule === 'unspecified') {
+        delete nextFilters.exclude_active_brain_mets;
+        delete nextFilters.allow_stable_brain_mets;
+      } else if (draftCnsRule === 'allow_stable') {
+        nextFilters.exclude_active_brain_mets = true;
+        nextFilters.allow_stable_brain_mets = true;
+      } else {
+        nextFilters.exclude_active_brain_mets = true;
+        nextFilters.allow_stable_brain_mets = false;
+      }
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = getStoredAuthToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch(
+        apiUrl(`/api/v1/protocol/${encodeURIComponent(protocol.protocol_id)}/criteria/verify`),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            structured_filters: nextFilters,
+            notes: draftVerifyNotes.trim() || undefined,
+          }),
+        }
+      );
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(extractApiErrorMessage(data, `Verification failed (HTTP ${res.status}).`));
+      }
+      const verifiedProto = data as ClinicalProtocol;
+      await onProtocolUpdated?.(verifiedProto);
+      await onRetryAudit?.();
+      setShowCriteriaVerifyEditor(false);
+      setVerifySuccessMsg('Protocol criteria verified and saved to DuckDB.');
+    } catch (err: unknown) {
+      setVerifyError(err instanceof Error ? err.message : 'Unable to save verified criteria.');
+    } finally {
+      setVerifySaving(false);
+    }
+  };
 
   const handleDownloadPdfDossier = async () => {
     setExportPdfLoading(true);
@@ -528,7 +634,10 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
                 {protocol.indication}
               </span>
               <span className="text-[11px] font-mono text-charcoal-500 whitespace-nowrap">
-                Target N={protocol.target_enrollment} • {protocol.study_duration_weeks} weeks
+                Target N={protocol.target_enrollment != null ? protocol.target_enrollment : 'Unspecified'} •{' '}
+                {protocol.study_duration_weeks != null
+                  ? `${protocol.study_duration_weeks} weeks`
+                  : 'Duration Unspecified'}
               </span>
             </div>
             <button
@@ -540,22 +649,270 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
             </button>
           </div>
         )}
-        {protocol.extraction_status === 'heuristic_fallback' && (
-          <div className="mb-4 p-3.5 bg-amber-50 border border-amber-200 rounded-2xl flex items-start space-x-3 text-xs text-amber-900 shadow-2xs">
-            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-            <div className="flex-1">
-              <span className="font-serif font-bold text-xs text-amber-950 block">
-                Heuristic Oncology Baseline Active
-              </span>
-              <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed font-sans">
-                {protocol.extraction_notes || 'The uploaded protocol yielded sparse schedule tables. Standard Phase II/III oncology baseline parameters were applied so you can immediately conduct sensitivity simulations and modify visits.'}
-              </p>
+
+        {(() => {
+          const isSyntheticProto =
+            protocol.extraction_status === 'synthetic_demo' ||
+            ['PS-ONC-2026-001', 'PS-ONC-2026-002', 'PS-ONC-2026-003'].includes(protocol.protocol_id);
+          const isOcrOrFailed =
+            protocol.extraction_status === 'ocr_required' ||
+            protocol.extraction_status === 'extraction_failed';
+          const hasReviewNeeds =
+            Boolean(protocol.eligibility?.has_unverified_criteria) ||
+            Boolean(protocol.eligibility?.has_conflicting_criteria) ||
+            protocol.extraction_status === 'partial_extraction' ||
+            protocol.extraction_status === 'gemini_structured' ||
+            protocol.extraction_status === 'heuristic_fallback';
+          const isHumanVerified =
+            protocol.extraction_status === 'human_verified' ||
+            Boolean(protocol.eligibility?.criteria_verified_at);
+          const canReviewVerify =
+            !isSyntheticProto && (user?.role === 'doctor' || user?.role === 'admin');
+          const warnings = protocol.eligibility?.extraction_warnings ?? [];
+
+          return (
+            <div className="space-y-3 mb-4">
+              {verifySuccessMsg && (
+                <div className="p-3 bg-sage-50 border border-sage-200 rounded-2xl flex items-center justify-between gap-2 text-xs text-sage-900">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 text-sage-600 shrink-0" />
+                    <span className="font-semibold">{verifySuccessMsg}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVerifySuccessMsg(null)}
+                    className="text-[11px] font-mono text-sage-700 hover:underline cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {isHumanVerified && (
+                <div className="p-3 bg-sage-50 border border-sage-200 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs text-sage-900">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-sage-700 shrink-0" />
+                    <div>
+                      <span className="font-serif font-bold block">Investigator-Verified Eligibility Criteria</span>
+                      <span className="text-[11px] font-mono text-sage-800">
+                        Verified by {protocol.eligibility?.criteria_verified_by || 'Authorized Investigator'}
+                        {protocol.eligibility?.criteria_verified_at ? ` • ${protocol.eligibility.criteria_verified_at}` : ''}
+                      </span>
+                    </div>
+                  </div>
+                  {canReviewVerify && (
+                    <button
+                      type="button"
+                      onClick={openVerifyEditor}
+                      className="px-3 py-1 rounded-full border border-sage-300 bg-white hover:bg-sage-100 text-[11px] font-mono font-semibold text-sage-900 cursor-pointer"
+                    >
+                      Edit Verified Criteria
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {(isOcrOrFailed || hasReviewNeeds) && (
+                <div
+                  className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs shadow-2xs ${
+                    isOcrOrFailed || protocol.eligibility?.has_conflicting_criteria
+                      ? 'bg-red-50 border-red-200 text-red-950'
+                      : 'bg-amber-50 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-3 flex-1">
+                    <AlertTriangle
+                      className={`h-4 w-4 shrink-0 mt-0.5 ${
+                        isOcrOrFailed || protocol.eligibility?.has_conflicting_criteria
+                          ? 'text-red-600'
+                          : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="flex-1 space-y-1">
+                      <span className="font-serif font-bold text-xs block">
+                        {protocol.extraction_status === 'ocr_required'
+                          ? 'OCR Required — Scanned / Image-Only PDF Detected'
+                          : protocol.extraction_status === 'extraction_failed'
+                          ? 'Protocol Extraction Failed — Manual Review Required'
+                          : protocol.eligibility?.has_conflicting_criteria
+                          ? 'Conflicting Eligibility Criteria Detected — Human Resolution Required'
+                          : 'Human Review Required Before Screening'}
+                      </span>
+                      <p className="text-[11px] leading-relaxed font-sans">
+                        {warnings[0] ||
+                          protocol.extraction_notes ||
+                          'Some eligibility criteria could not be reliably extracted. Human review is required before using these criteria for screening.'}
+                      </p>
+                      {warnings.length > 1 && (
+                        <ul className="list-disc pl-4 space-y-0.5 text-[11px] font-mono">
+                          {warnings.slice(1, 4).map((w, idx) => (
+                            <li key={idx}>{w}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {(protocol.eligibility?.missing_required_domains?.length ?? 0) > 0 && (
+                        <p className="text-[10px] font-mono opacity-85">
+                          Unspecified domains (never defaulted):{' '}
+                          {protocol.eligibility.missing_required_domains!.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/80 border border-current/20 font-semibold uppercase">
+                      {protocol.extraction_status || 'review_required'}
+                    </span>
+                    {canReviewVerify && (
+                      <button
+                        type="button"
+                        onClick={openVerifyEditor}
+                        className="px-3 py-1.5 rounded-full bg-charcoal-900 hover:bg-charcoal-800 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        Review & Verify Criteria
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {showCriteriaVerifyEditor && verifyDraftProtoId === protocol.protocol_id && (
+                <div className="p-4 bg-white border-2 border-charcoal-900 rounded-2xl shadow-md space-y-3 text-xs">
+                  <div className="flex items-center justify-between border-b border-linen-200 pb-2">
+                    <div>
+                      <h4 className="font-serif font-bold text-sm text-charcoal-900">
+                        Investigator Eligibility Criteria Verification ({protocol.protocol_id})
+                      </h4>
+                      <p className="text-[11px] text-charcoal-500">
+                        Leave any parameter blank to keep it explicitly unspecified in protocol rules. Confirming stamps HUMAN_VERIFIED provenance.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCriteriaVerifyEditor(false)}
+                      className="p-1 text-charcoal-400 hover:text-charcoal-700 cursor-pointer"
+                      aria-label="Close criteria verification editor"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {verifyError && (
+                    <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-red-800 font-mono text-[11px]">
+                      {verifyError}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono">
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">Min eGFR (mL/min)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        placeholder="Unspecified"
+                        value={draftMinEgfr}
+                        onChange={(e) => setDraftMinEgfr(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">Max ECOG (0-4)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        max="4"
+                        placeholder="Unspecified"
+                        value={draftMaxEcog}
+                        onChange={(e) => setDraftMaxEcog(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">Min Age (Years)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        placeholder="Unspecified"
+                        value={draftMinAge}
+                        onChange={(e) => setDraftMinAge(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">Max Age (Years)</span>
+                      <input
+                        type="number"
+                        step="1"
+                        placeholder="Unspecified"
+                        value={draftMaxAge}
+                        onChange={(e) => setDraftMaxAge(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">Max Prior Lines</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        max="10"
+                        placeholder="Unspecified"
+                        value={draftMaxPriorLines}
+                        onChange={(e) => setDraftMaxPriorLines(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] font-bold text-charcoal-600 uppercase block">CNS Metastases Rule</span>
+                      <select
+                        value={draftCnsRule}
+                        onChange={(e) =>
+                          setDraftCnsRule(e.target.value as 'unspecified' | 'allow_stable' | 'exclude_all')
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                      >
+                        <option value="unspecified">Unspecified</option>
+                        <option value="allow_stable">Allow Stable Treated (Exclude Active)</option>
+                        <option value="exclude_all">Exclude Any Known CNS</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-[10px] font-mono font-bold text-charcoal-600 uppercase block">
+                      Investigator Verification Notes
+                    </span>
+                    <input
+                      type="text"
+                      placeholder="e.g., Confirmed against Protocol Section 4.1 p. 22"
+                      value={draftVerifyNotes}
+                      onChange={(e) => setDraftVerifyNotes(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg border border-linen-300 text-xs bg-linen-50 focus:outline-none focus:border-charcoal-900"
+                    />
+                  </label>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowCriteriaVerifyEditor(false)}
+                      className="px-3.5 py-1.5 rounded-full border border-linen-300 text-charcoal-700 hover:bg-linen-100 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={verifySaving}
+                      onClick={() => void handleSaveVerifiedCriteria()}
+                      className="px-4 py-1.5 rounded-full bg-sage-700 hover:bg-sage-800 text-white font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {verifySaving ? 'Saving Verification…' : 'Confirm & Save Verified Criteria'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-200/60 text-amber-900 font-semibold uppercase">
-              Baseline Mode
-            </span>
-          </div>
-        )}
+          );
+        })()}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           
@@ -564,19 +921,41 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
             <div className={currentTab === 'sandbox' ? 'lg:col-span-5 space-y-4' : 'lg:col-span-4 space-y-4'}>
             <div className="bg-white rounded-2xl border border-linen-300 p-5 shadow-xs">
               
-              <div className="flex items-center justify-between pb-3 border-b border-linen-200">
+              <div className="flex items-center justify-between pb-3 border-b border-linen-200 gap-2">
                 <div className="flex items-center space-x-2">
                   <FileText className="h-4 w-4 text-terracotta-600" />
                   <h3 className="font-serif font-bold text-sm text-charcoal-900">
                     Protocol Ground Truth
                   </h3>
                 </div>
-                <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
-                  protocol.extracted_page_count
+                <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full whitespace-nowrap ${
+                  protocol.extraction_status === 'human_verified' || protocol.eligibility?.criteria_verified_at
+                    ? 'bg-sage-100 text-sage-800 border border-sage-300 font-bold'
+                    : protocol.extraction_status === 'synthetic_demo'
+                    ? 'bg-linen-200 text-charcoal-800 font-semibold'
+                    : protocol.extraction_status === 'ocr_required' || protocol.extraction_status === 'extraction_failed'
+                    ? 'bg-red-100 text-red-800 border border-red-200 font-bold'
+                    : protocol.eligibility?.has_unverified_criteria || protocol.extraction_status === 'partial_extraction' || protocol.extraction_status === 'gemini_structured'
+                    ? 'bg-amber-100 text-amber-900 border border-amber-200 font-bold'
+                    : protocol.extracted_page_count
                     ? 'bg-sage-100 text-sage-800 border border-sage-200 font-bold'
                     : 'bg-linen-200 text-charcoal-700'
                 }`}>
-                  {protocol.extracted_page_count ? 'PARSED FROM PDF' : 'LINKED EVIDENCE'}
+                  {protocol.extraction_status === 'human_verified' || protocol.eligibility?.criteria_verified_at
+                    ? 'HUMAN-VERIFIED'
+                    : protocol.extraction_status === 'synthetic_demo'
+                    ? 'SYNTHETIC DEMO TEMPLATE'
+                    : protocol.extraction_status === 'ocr_required'
+                    ? 'OCR REQUIRED'
+                    : protocol.extraction_status === 'extraction_failed'
+                    ? 'EXTRACTION FAILED'
+                    : protocol.extraction_status === 'gemini_structured'
+                    ? 'AI-EXTRACTED (REVIEW)'
+                    : protocol.extraction_status === 'partial_extraction'
+                    ? 'PARTIAL EXTRACTION'
+                    : protocol.extracted_page_count
+                    ? 'PARSED FROM PDF'
+                    : 'LINKED EVIDENCE'}
                 </span>
               </div>
 
@@ -596,15 +975,17 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
                       {protocol.indication}
                     </span>
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white text-charcoal-700 border border-linen-300">
-                      N={protocol.target_enrollment} Target
+                      Target N={protocol.target_enrollment != null ? protocol.target_enrollment : 'Unspecified'}
                     </span>
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white text-charcoal-700 border border-linen-300">
-                      {protocol.study_duration_weeks} Weeks
+                      {protocol.study_duration_weeks != null
+                        ? `${protocol.study_duration_weeks} Weeks`
+                        : 'Duration Unspecified'}
                     </span>
                   </div>
                 </div>
 
-                {/* Extracted Structured Biomarker Filters */}
+                {/* Extracted Structured Biomarker Filters (always honest about missing/unknown values) */}
                 {protocol.eligibility?.structured_filters && (
                   <div className="p-3 bg-charcoal-950 text-white rounded-xl space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -613,36 +994,100 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
                       </span>
                       {protocol.eligibility.criteria && protocol.eligibility.criteria.length > 0 && (
                         <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-charcoal-800 text-sage-300 border border-charcoal-700">
-                          {protocol.eligibility.criteria.filter((c) => c.validation_status === 'VALIDATED').length}/
-                          {protocol.eligibility.criteria.length} text-verified
+                          {protocol.eligibility.criteria.filter((c) => c.review_status === 'VERIFIED' || c.validation_status === 'VALIDATED').length}/
+                          {protocol.eligibility.criteria.length} verified
                         </span>
                       )}
                     </div>
                     <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                      {protocol.eligibility.structured_filters.min_egfr !== undefined && (
-                        <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
-                          <span className="text-charcoal-400 block text-[9px]">eGFR THRESHOLD:</span>
+                      <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
+                        <span className="text-charcoal-400 block text-[9px]">eGFR THRESHOLD:</span>
+                        {protocol.eligibility.structured_filters.min_egfr != null ? (
                           <strong className="text-terracotta-400">≥ {protocol.eligibility.structured_filters.min_egfr} mL/min</strong>
-                        </div>
-                      )}
-                      {protocol.eligibility.structured_filters.max_ecog !== undefined && (
-                        <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
-                          <span className="text-charcoal-400 block text-[9px]">PERFORMANCE STATUS:</span>
+                        ) : (
+                          <span className="text-amber-300/90">Not specified / Unknown</span>
+                        )}
+                      </div>
+                      <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
+                        <span className="text-charcoal-400 block text-[9px]">PERFORMANCE STATUS:</span>
+                        {protocol.eligibility.structured_filters.max_ecog != null ? (
                           <strong className="text-sage-400">ECOG ≤ {protocol.eligibility.structured_filters.max_ecog}</strong>
-                        </div>
-                      )}
-                      {protocol.eligibility.structured_filters.min_age !== undefined && (
-                        <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
-                          <span className="text-charcoal-400 block text-[9px]">MINIMUM AGE:</span>
+                        ) : (
+                          <span className="text-amber-300/90">Not specified / Unknown</span>
+                        )}
+                      </div>
+                      <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
+                        <span className="text-charcoal-400 block text-[9px]">MINIMUM AGE:</span>
+                        {protocol.eligibility.structured_filters.min_age != null ? (
                           <span className="text-white">≥ {protocol.eligibility.structured_filters.min_age} Yrs</span>
-                        </div>
-                      )}
-                      {protocol.eligibility.structured_filters.max_prior_lines !== undefined && (
-                        <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
-                          <span className="text-charcoal-400 block text-[9px]">PRIOR THERAPY LINES:</span>
+                        ) : (
+                          <span className="text-amber-300/90">Not specified / Unknown</span>
+                        )}
+                      </div>
+                      <div className="p-1.5 rounded bg-charcoal-900 border border-charcoal-800">
+                        <span className="text-charcoal-400 block text-[9px]">PRIOR THERAPY LINES:</span>
+                        {protocol.eligibility.structured_filters.max_prior_lines != null ? (
                           <span className="text-white">≤ {protocol.eligibility.structured_filters.max_prior_lines}</span>
-                        </div>
-                      )}
+                        ) : (
+                          <span className="text-amber-300/90">Not specified / Unknown</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Structured Criteria Evidence & Provenance List */}
+                {protocol.eligibility?.criteria && protocol.eligibility.criteria.length > 0 && (
+                  <div className="p-3 bg-linen-50 rounded-xl border border-linen-200 space-y-2">
+                    <div className="flex items-center justify-between text-[10px] font-mono uppercase text-charcoal-600 font-bold">
+                      <span>Criterion Provenance & Review Status</span>
+                      {(user?.role === 'doctor' || user?.role === 'admin') &&
+                        protocol.extraction_status !== 'synthetic_demo' &&
+                        !['PS-ONC-2026-001', 'PS-ONC-2026-002', 'PS-ONC-2026-003'].includes(protocol.protocol_id) && (
+                          <button
+                            type="button"
+                            onClick={openVerifyEditor}
+                            className="text-terracotta-700 hover:underline cursor-pointer normal-case font-semibold"
+                          >
+                            Review & Verify
+                          </button>
+                        )}
+                    </div>
+                    <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+                      {protocol.eligibility.criteria.map((c) => {
+                        const rStatus = c.review_status || 'NEEDS_REVIEW';
+                        const isAmbig = rStatus === 'AMBIGUOUS' || c.criterion_type === 'CONFLICT';
+                        const isUnext = rStatus === 'UNEXTRACTED' || c.criterion_type === 'MISSING';
+                        return (
+                          <div
+                            key={c.criterion_id}
+                            className={`p-2 rounded-lg border text-[11px] font-sans ${
+                              isAmbig
+                                ? 'bg-red-50 border-red-200 text-red-900'
+                                : isUnext || rStatus === 'NEEDS_REVIEW'
+                                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                : 'bg-white border-linen-300 text-charcoal-800'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
+                              <span className="font-bold">{c.clinical_parameter}</span>
+                              <span>
+                                {c.source_type || 'UNKNOWN'} • {rStatus}
+                                {c.source_page ? ` • p.${c.source_page}` : ''}
+                              </span>
+                            </div>
+                            <p className="font-medium mt-0.5">{c.description}</p>
+                            {c.conflict_details && (
+                              <p className="text-[10px] font-mono text-red-800 mt-0.5">{c.conflict_details}</p>
+                            )}
+                            {c.source_text && (
+                              <p className="text-[10px] italic text-charcoal-500 mt-0.5 line-clamp-2">
+                                “{c.source_text}”
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -680,28 +1125,34 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
                     <span className="text-charcoal-400 font-normal">Click to Inspect</span>
                   </div>
 
-                  {(protocol.eligibility?.inclusion_criteria ?? []).slice(0, 6).map((criterion, i) => {
-                    const clauseId = `inc-${i}`;
-                    const isSelected = activeLinkedClause === clauseId;
-                    return (
-                      <div
-                        key={clauseId}
-                        onClick={() => setActiveLinkedClause(clauseId)}
-                        className={`p-2.5 rounded-xl cursor-pointer transition-all border ${
-                          isSelected
-                            ? 'bg-sage-50 border-2 border-sage-500 shadow-2xs'
-                            : 'bg-white border-linen-300 hover:bg-linen-50'
-                        }`}
-                      >
-                        <div className="flex items-start space-x-2">
-                          <CheckCircle2 className="h-3.5 w-3.5 text-sage-600 mt-0.5 flex-shrink-0" />
-                          <p className="text-charcoal-900 text-xs leading-snug">
-                            {criterion}
-                          </p>
+                  {(protocol.eligibility?.inclusion_criteria ?? []).length === 0 ? (
+                    <div className="p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] font-mono">
+                      No inclusion criteria were reliably extracted from this protocol document.
+                    </div>
+                  ) : (
+                    (protocol.eligibility?.inclusion_criteria ?? []).slice(0, 6).map((criterion, i) => {
+                      const clauseId = `inc-${i}`;
+                      const isSelected = activeLinkedClause === clauseId;
+                      return (
+                        <div
+                          key={clauseId}
+                          onClick={() => setActiveLinkedClause(clauseId)}
+                          className={`p-2.5 rounded-xl cursor-pointer transition-all border ${
+                            isSelected
+                              ? 'bg-sage-50 border-2 border-sage-500 shadow-2xs'
+                              : 'bg-white border-linen-300 hover:bg-linen-50'
+                          }`}
+                        >
+                          <div className="flex items-start space-x-2">
+                            <CheckCircle2 className="h-3.5 w-3.5 text-sage-600 mt-0.5 flex-shrink-0" />
+                            <p className="text-charcoal-900 text-xs leading-snug">
+                              {criterion}
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })
+                  )}
                 </div>
 
                 {/* Dynamic Exclusion Criteria */}
@@ -711,33 +1162,39 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
                     <span className="text-charcoal-400 font-normal">Risk Points</span>
                   </div>
 
-                  {(protocol.eligibility?.exclusion_criteria ?? []).slice(0, 5).map((criterion, i) => {
-                    const clauseId = `exc-${i}`;
-                    const isSelected = activeLinkedClause === clauseId;
-                    return (
-                      <div
-                        key={clauseId}
-                        onClick={() => setActiveLinkedClause(clauseId)}
-                        className={`p-2.5 rounded-xl cursor-pointer transition-all border ${
-                          isSelected
-                            ? 'bg-terracotta-50 border-2 border-terracotta-500 shadow-2xs'
-                            : 'bg-white border-linen-300 hover:bg-linen-50'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-1">
-                          <div className="flex items-start space-x-2">
-                            <AlertTriangle className="h-3.5 w-3.5 text-terracotta-600 mt-0.5 flex-shrink-0" />
-                            <p className="text-charcoal-900 text-xs leading-snug">
-                              {criterion}
-                            </p>
+                  {(protocol.eligibility?.exclusion_criteria ?? []).length === 0 ? (
+                    <div className="p-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] font-mono">
+                      No exclusion criteria were reliably extracted from this protocol document.
+                    </div>
+                  ) : (
+                    (protocol.eligibility?.exclusion_criteria ?? []).slice(0, 5).map((criterion, i) => {
+                      const clauseId = `exc-${i}`;
+                      const isSelected = activeLinkedClause === clauseId;
+                      return (
+                        <div
+                          key={clauseId}
+                          onClick={() => setActiveLinkedClause(clauseId)}
+                          className={`p-2.5 rounded-xl cursor-pointer transition-all border ${
+                            isSelected
+                              ? 'bg-terracotta-50 border-2 border-terracotta-500 shadow-2xs'
+                              : 'bg-white border-linen-300 hover:bg-linen-50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-1">
+                            <div className="flex items-start space-x-2">
+                              <AlertTriangle className="h-3.5 w-3.5 text-terracotta-600 mt-0.5 flex-shrink-0" />
+                              <p className="text-charcoal-900 text-xs leading-snug">
+                                {criterion}
+                              </p>
+                            </div>
+                            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-terracotta-100 text-terracotta-800 font-bold flex-shrink-0">
+                              EXCL
+                            </span>
                           </div>
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-terracotta-100 text-terracotta-800 font-bold flex-shrink-0">
-                            EXCL
-                          </span>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })
+                  )}
                 </div>
               </div>
             </div>

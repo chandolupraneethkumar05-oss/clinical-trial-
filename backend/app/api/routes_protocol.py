@@ -12,7 +12,8 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from app.models.protocol import ClinicalTrialProtocol, ProtocolEligibilityCriteria
+from app.models.protocol import ClinicalTrialProtocol, ProtocolEligibilityCriteria, StructuredCriterion
+from app.models.patient import CohortFilterCriteria
 from app.models.burden import ProtocolVisit, AssessmentProcedure, PatientBurdenBreakdown
 from app.engine.burden_scorer import burden_engine, STANDARD_PROCEDURE_CATALOG
 from app.engine.pdf_parser import ProtocolPDFParser
@@ -21,6 +22,154 @@ from app.db.duckdb_client import db_client
 
 router = APIRouter(prefix="/protocol", tags=["Protocol Analysis"])
 logger = logging.getLogger(__name__)
+
+
+_SAMPLE_FILTER_LABELS: dict[str, tuple[str, str, str, str, bool]] = {
+    "min_age": ("CRIT-AGE-MIN", "age", ">=", "Minimum age threshold", False),
+    "max_age": ("CRIT-AGE-MAX", "age", "<=", "Maximum age threshold", False),
+    "allowed_stages": ("CRIT-STAGE", "cancer_stage", "IN", "Eligible disease stages", False),
+    "max_ecog": ("CRIT-ECOG", "ecog_score", "<=", "ECOG Performance Status maximum", False),
+    "min_egfr": ("CRIT-EGFR", "egfr_ml_min", ">=", "Renal clearance eGFR minimum (mL/min)", False),
+    "min_anc": ("CRIT-ANC", "anc_cells_ul", ">=", "ANC hematologic minimum (cells/uL)", False),
+    "min_platelets": ("CRIT-PLT", "platelets_k_ul", ">=", "Platelets minimum (10^3/uL)", False),
+    "min_hemoglobin": ("CRIT-HGB", "hemoglobin_g_dl", ">=", "Hemoglobin minimum (g/dL)", False),
+    "max_total_bilirubin": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "Total bilirubin maximum (mg/dL)", False),
+    "max_alt_multiplier": ("CRIT-ALT", "alt_u_l", "<=", "ALT hepatic transaminase ULN multiplier", False),
+    "min_prior_lines": ("CRIT-PRIOR-MIN", "prior_lines", ">=", "Minimum prior systemic therapy lines", False),
+    "max_prior_lines": ("CRIT-PRIOR-MAX", "prior_lines", "<=", "Maximum prior systemic therapy lines", False),
+    "allow_stable_brain_mets": ("CRIT-CNS", "has_active_brain_mets", "!=", "CNS metastasis eligibility rule", True),
+    "exclude_active_autoimmune": ("CRIT-AUTOIMMUNE", "has_active_autoimmune", "!=", "Active autoimmune disease rule", True),
+}
+
+_FILTER_TO_CRITERION_META: dict[str, tuple[str, str, str, str, str, bool]] = {
+    "min_age": ("CRIT-AGE", "age", ">=", "INCLUSION", "Minimum age (years)", False),
+    "max_age": ("CRIT-MAX-AGE", "age", "<=", "INCLUSION", "Maximum age (years)", False),
+    "min_egfr": ("CRIT-EGFR", "egfr_ml_min", ">=", "INCLUSION", "Minimum eGFR (mL/min/1.73m2)", False),
+    "max_ecog": ("CRIT-ECOG", "ecog_score", "<=", "INCLUSION", "Maximum ECOG score", False),
+    "allowed_stages": ("CRIT-STAGE", "cancer_stage", "IN", "INCLUSION", "Allowed cancer stages", False),
+    "min_anc": ("CRIT-ANC", "anc_cells_ul", ">=", "INCLUSION", "Minimum ANC (cells/uL)", False),
+    "min_platelets": ("CRIT-PLT", "platelets_k_ul", ">=", "INCLUSION", "Minimum platelets (x10^3/uL)", False),
+    "min_hemoglobin": ("CRIT-HGB", "hemoglobin_g_dl", ">=", "INCLUSION", "Minimum hemoglobin (g/dL)", False),
+    "max_total_bilirubin": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "INCLUSION", "Maximum total bilirubin", False),
+    "max_alt_multiplier": ("CRIT-ALT", "alt_u_l", "<=", "INCLUSION", "Maximum ALT (x ULN)", False),
+    "min_prior_lines": ("CRIT-PRIOR-MIN", "prior_lines", ">=", "INCLUSION", "Minimum prior therapy lines", False),
+    "max_prior_lines": ("CRIT-PRIOR", "prior_lines", "<=", "INCLUSION", "Maximum prior therapy lines", False),
+    "allow_stable_brain_mets": ("CRIT-CNS", "has_active_brain_mets", "!=", "EXCLUSION", "CNS metastases eligibility rule", True),
+    "exclude_active_brain_mets": ("CRIT-CNS-ACTIVE", "has_active_brain_mets", "!=", "EXCLUSION", "Active CNS metastases exclusion", True),
+    "exclude_active_autoimmune": ("CRIT-AUTOIMMUNE", "has_active_autoimmune", "!=", "EXCLUSION", "Active autoimmune exclusion", True),
+    "target_cancer_types": ("CRIT-CANCER", "cancer_type", "IN", "INCLUSION", "Target cancer types", True),
+    "target_biomarker_egfr_negative": ("CRIT-EGFR-WT", "biomarker_egfr_positive", "!=", "EXCLUSION", "EGFR mutation negative requirement", True),
+    "target_biomarker_her2_negative": ("CRIT-HER2-NEG", "biomarker_her2_positive", "!=", "EXCLUSION", "HER2 negative requirement", True),
+    "target_biomarker_hormone_receptor_negative": ("CRIT-HR-NEG", "biomarker_hr_positive", "!=", "EXCLUSION", "Hormone receptor negative requirement", True),
+    "target_biomarker_bcma_positive": ("CRIT-BCMA-POS", "biomarker_bcma_positive", "==", "INCLUSION", "BCMA positive requirement", True),
+    "min_pdl1_tps": ("CRIT-PDL1", "pdl1_tps_pct", ">=", "INCLUSION", "PD-L1 TPS minimum (%)", False),
+}
+
+
+def _build_sample_criteria(structured_filters: dict[str, Any]) -> list[StructuredCriterion]:
+    """Builds explicitly tagged synthetic_template criteria for canonical demo protocols."""
+    criteria: list[StructuredCriterion] = []
+    for key, val in structured_filters.items():
+        if val is None or key not in _SAMPLE_FILTER_LABELS:
+            continue
+        cid, param, comp, label, is_hard = _SAMPLE_FILTER_LABELS[key]
+        criteria.append(
+            StructuredCriterion(
+                criterion_id=cid,
+                description=f"{label}: {val}",
+                criterion_type="EXCLUSION" if key in {"allow_stable_brain_mets", "exclude_active_autoimmune"} else "INCLUSION",
+                clinical_parameter=param,
+                comparator=comp,
+                threshold=val,
+                is_hard_rule=is_hard,
+                source_section="Canonical Sample Protocol Template",
+                source_type="SYNTHETIC_DEMO",
+                extraction_method="synthetic_template",
+                extraction_confidence=None,
+                confidence_calibrated=False,
+                validation_status="VALIDATED",
+                review_status="VERIFIED",
+            )
+        )
+    return criteria
+
+
+def normalize_uploaded_protocol_record(proto: ClinicalTrialProtocol) -> ClinicalTrialProtocol:
+    """
+    Normalizes legacy uploaded protocol JSON records so older un-provenanced DuckDB
+    documents are surfaced as UNKNOWN / NEEDS_REVIEW rather than silently trusted.
+    Never modifies canonical synthetic templates or human-verified records.
+    """
+    if proto.extraction_status == "synthetic_demo" or proto.protocol_id in {
+        "PS-ONC-2026-001", "PS-ONC-2026-002", "PS-ONC-2026-003",
+    }:
+        return proto
+
+    elig = proto.eligibility
+    filters = dict(elig.structured_filters or {})
+    criteria = list(elig.criteria or [])
+    warnings = list(elig.extraction_warnings or [])
+
+    if not criteria and filters:
+        for fkey, fval in filters.items():
+            if fval is None:
+                continue
+            meta = _FILTER_TO_CRITERION_META.get(fkey)
+            cid, param, comp, ctype, desc_prefix, is_hard = meta or (
+                f"CRIT-{fkey.upper()}", fkey, "==", "INCLUSION", fkey, False
+            )
+            criteria.append(
+                StructuredCriterion(
+                    criterion_id=cid,
+                    description=f"{desc_prefix}: {fval}",
+                    criterion_type=ctype,
+                    clinical_parameter=param,
+                    comparator=comp,
+                    threshold=fval,
+                    is_hard_rule=is_hard,
+                    source_type="UNKNOWN",
+                    extraction_method="legacy_unprovenanced",
+                    extraction_confidence=None,
+                    confidence_calibrated=False,
+                    validation_status="UNVALIDATED",
+                    review_status="NEEDS_REVIEW",
+                )
+            )
+        legacy_warn = (
+            "Legacy uploaded protocol lacks criterion-level provenance; "
+            "human verification is required before using these criteria for screening."
+        )
+        if legacy_warn not in warnings:
+            warnings.insert(0, legacy_warn)
+
+    has_conflicting = any(
+        c.review_status == "AMBIGUOUS" or bool(c.conflict_details) for c in criteria
+    )
+    has_unverified = (
+        elig.has_unverified_criteria
+        or has_conflicting
+        or (
+            not elig.criteria_verified_at
+            and (
+                proto.extraction_status in {"heuristic_fallback", "partial_extraction", "ocr_required", "extraction_failed", "gemini_structured"}
+                or any(
+                    c.review_status in {"NEEDS_REVIEW", "UNEXTRACTED", "AMBIGUOUS"}
+                    or c.source_type in {"AI_EXTRACTED", "UNKNOWN"}
+                    for c in criteria
+                )
+            )
+        )
+    )
+    if has_unverified and not warnings:
+        warnings.append(
+            "Some eligibility criteria require investigator verification before authoritative screening."
+        )
+
+    elig.criteria = criteria
+    elig.extraction_warnings = warnings
+    elig.has_conflicting_criteria = has_conflicting
+    elig.has_unverified_criteria = has_unverified
+    return proto
 
 
 # ── Canonical Sample Protocol Factories ──────────────────────────────────────
@@ -125,6 +274,7 @@ def get_canonical_nsclc_sample_protocol() -> ClinicalTrialProtocol:
             "target_biomarker_egfr_negative": True,
         },
     )
+    eligibility.criteria = _build_sample_criteria(eligibility.structured_filters)
 
     burden = burden_engine.calculate_protocol_burden(visits, study_duration_weeks=52)
 
@@ -141,6 +291,8 @@ def get_canonical_nsclc_sample_protocol() -> ClinicalTrialProtocol:
         burden=burden,
         source_filename="MK3475_042_Keynote_Study_Protocol.pdf",
         extracted_page_count=148,
+        extraction_status="synthetic_demo",
+        extraction_notes="Canonical synthetic reference protocol template for feasibility simulation and demonstration.",
     )
 
 
@@ -230,6 +382,7 @@ def get_canonical_tnbc_sample_protocol() -> ClinicalTrialProtocol:
             "target_biomarker_hormone_receptor_negative": True,
         },
     )
+    eligibility.criteria = _build_sample_criteria(eligibility.structured_filters)
 
     burden = burden_engine.calculate_protocol_burden(visits, study_duration_weeks=42)
 
@@ -246,6 +399,8 @@ def get_canonical_tnbc_sample_protocol() -> ClinicalTrialProtocol:
         burden=burden,
         source_filename="ASCENT_IO_Phase2_Protocol_v3.pdf",
         extracted_page_count=112,
+        extraction_status="synthetic_demo",
+        extraction_notes="Canonical synthetic reference protocol template for feasibility simulation and demonstration.",
     )
 
 
@@ -339,6 +494,7 @@ def get_canonical_myeloma_sample_protocol() -> ClinicalTrialProtocol:
             "target_biomarker_bcma_positive": True,
         },
     )
+    eligibility.criteria = _build_sample_criteria(eligibility.structured_filters)
 
     burden = burden_engine.calculate_protocol_burden(visits, study_duration_weeks=60)
 
@@ -355,6 +511,8 @@ def get_canonical_myeloma_sample_protocol() -> ClinicalTrialProtocol:
         burden=burden,
         source_filename="MAJESTATIK_Phase3_Protocol_v2.pdf",
         extracted_page_count=187,
+        extraction_status="synthetic_demo",
+        extraction_notes="Canonical synthetic reference protocol template for feasibility simulation and demonstration.",
     )
 
 
@@ -564,19 +722,257 @@ async def upload_protocol_pdf(
 
 @router.get("/uploaded", response_model=list[ClinicalTrialProtocol])
 async def get_uploaded_protocols(_user: AuthenticatedUser = Depends(require_role(["doctor", "admin"]))):
-    """Retrieves all stored uploaded protocols from DuckDB."""
+    """Retrieves all stored uploaded protocols from DuckDB with legacy provenance normalization."""
     conn = db_client.get_connection()
     try:
         rows = conn.execute("SELECT data_json FROM uploaded_protocols ORDER BY uploaded_at DESC").fetchall()
         protocols = []
         for r in rows:
             try:
-                protocols.append(ClinicalTrialProtocol(**json.loads(r[0])))
+                proto = ClinicalTrialProtocol(**json.loads(r[0]))
+                protocols.append(normalize_uploaded_protocol_record(proto))
             except Exception:
                 continue
         return protocols
     finally:
         conn.close()
+
+
+class CriterionVerificationPatch(BaseModel):
+    criterion_id: Optional[str] = None
+    clinical_parameter: Optional[str] = None
+    description: Optional[str] = None
+    criterion_type: Optional[str] = None
+    comparator: Optional[str] = None
+    threshold: Any = None
+    filter_key: Optional[str] = None
+    source_page: Optional[int] = None
+    source_text: Optional[str] = None
+    action: str = "verify"  # "verify" | "remove"
+
+
+class VerifyProtocolCriteriaRequest(BaseModel):
+    structured_filters: Optional[dict[str, Any]] = None
+    inclusion_criteria: Optional[list[str]] = None
+    exclusion_criteria: Optional[list[str]] = None
+    criteria: Optional[list[CriterionVerificationPatch]] = None
+    notes: Optional[str] = None
+
+
+@router.post("/{protocol_id}/criteria/verify", response_model=ClinicalTrialProtocol)
+async def verify_protocol_criteria(
+    protocol_id: str,
+    payload: VerifyProtocolCriteriaRequest,
+    user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """
+    Human-in-the-loop investigator verification workflow for extracted protocol eligibility criteria.
+    Allows doctors or administrators to confirm, resolve conflicts, edit structured filter thresholds,
+    and stamp HUMAN_VERIFIED provenance atomically in DuckDB with audit logging.
+    """
+    conn = db_client.get_connection()
+    try:
+        row = conn.execute(
+            "SELECT data_json FROM uploaded_protocols WHERE protocol_id = ?",
+            (protocol_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Uploaded protocol '{protocol_id}' was not found for criteria verification.",
+        )
+
+    proto = normalize_uploaded_protocol_record(ClinicalTrialProtocol(**json.loads(row[0])))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    elig = proto.eligibility
+
+    if payload.inclusion_criteria is not None:
+        elig.inclusion_criteria = [str(s).strip() for s in payload.inclusion_criteria if str(s).strip()]
+    if payload.exclusion_criteria is not None:
+        elig.exclusion_criteria = [str(s).strip() for s in payload.exclusion_criteria if str(s).strip()]
+
+    # Track updated filters cleanly (never retaining accidental null/empty entries)
+    updated_filters: dict[str, Any] = dict(elig.structured_filters or {})
+    if payload.structured_filters is not None:
+        updated_filters = {
+            k: v for k, v in payload.structured_filters.items()
+            if v is not None and not (isinstance(v, list) and len(v) == 0)
+        }
+
+    # Apply per-criterion explicit patches if supplied
+    existing_by_id = {c.criterion_id: c for c in elig.criteria}
+    removed_ids: set[str] = set()
+    if payload.criteria:
+        for patch in payload.criteria:
+            cid = patch.criterion_id or (
+                _FILTER_TO_CRITERION_META[patch.filter_key][0]
+                if patch.filter_key and patch.filter_key in _FILTER_TO_CRITERION_META
+                else f"CRIT-{(patch.clinical_parameter or 'CUSTOM').upper()}"
+            )
+            if patch.action == "remove":
+                removed_ids.add(cid)
+                if patch.filter_key:
+                    updated_filters.pop(patch.filter_key, None)
+                continue
+
+            if patch.filter_key and patch.threshold is not None:
+                updated_filters[patch.filter_key] = patch.threshold
+
+            meta = _FILTER_TO_CRITERION_META.get(patch.filter_key or "")
+            existing = existing_by_id.get(cid)
+            ctype = patch.criterion_type or (meta[3] if meta else (existing.criterion_type if existing else "INCLUSION"))
+            if ctype == "CONFLICT":
+                ctype = meta[3] if meta else "INCLUSION"
+            comp = patch.comparator or (meta[2] if meta else (existing.comparator if existing else ">="))
+            param = patch.clinical_parameter or (meta[1] if meta else (existing.clinical_parameter if existing else cid.lower()))
+            desc = patch.description or (
+                f"{meta[4]}: {patch.threshold}" if meta else (existing.description if existing else cid)
+            )
+            existing_by_id[cid] = StructuredCriterion(
+                criterion_id=cid,
+                description=desc,
+                criterion_type=ctype,
+                clinical_parameter=param,
+                comparator=comp,
+                threshold=patch.threshold if patch.threshold is not None else (existing.threshold if existing else None),
+                unit=existing.unit if existing else None,
+                is_required=existing.is_required if existing else True,
+                is_hard_rule=meta[5] if meta else (existing.is_hard_rule if existing else False),
+                source_section=existing.source_section if existing else "Investigator Review",
+                source_type="HUMAN_VERIFIED",
+                source_page=patch.source_page if patch.source_page is not None else (existing.source_page if existing else None),
+                source_text=patch.source_text if patch.source_text is not None else (existing.source_text if existing else None),
+                extraction_method="human_review",
+                extraction_confidence=existing.extraction_confidence if existing else None,
+                confidence_calibrated=False,
+                validation_status="VALIDATED",
+                review_status="VERIFIED",
+                conflict_details=None,
+                verified_by=user.email,
+                verified_by_role=user.role,
+                verified_at=now_iso,
+            )
+
+    # Validate merged structured_filters against CohortFilterCriteria bounds
+    allowed_model_fields = set(CohortFilterCriteria.model_fields.keys())
+    filter_candidate = {k: v for k, v in updated_filters.items() if k in allowed_model_fields}
+    try:
+        CohortFilterCriteria(**filter_candidate)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid eligibility threshold configuration: {exc}",
+        )
+
+    # Reconcile criteria list against active filters so conflicts are cleanly resolved or removed
+    final_criteria: list[StructuredCriterion] = []
+    handled_cids: set[str] = set()
+    for fkey, fval in updated_filters.items():
+        meta = _FILTER_TO_CRITERION_META.get(fkey)
+        cid = meta[0] if meta else f"CRIT-{fkey.upper()}"
+        existing = existing_by_id.get(cid)
+        ctype = meta[3] if meta else (existing.criterion_type if existing else "INCLUSION")
+        if ctype == "CONFLICT":
+            ctype = meta[3] if meta else "INCLUSION"
+        comp = meta[2] if meta else (existing.comparator if existing else "==")
+        param = meta[1] if meta else (existing.clinical_parameter if existing else fkey)
+        desc = (
+            existing.description
+            if existing and existing.review_status == "VERIFIED" and existing.threshold == fval
+            else (f"{meta[4]}: {fval}" if meta else f"{fkey}: {fval}")
+        )
+        final_criteria.append(
+            StructuredCriterion(
+                criterion_id=cid,
+                description=desc,
+                criterion_type=ctype,
+                clinical_parameter=param,
+                comparator=comp,
+                threshold=fval,
+                unit=existing.unit if existing else None,
+                is_required=existing.is_required if existing else True,
+                is_hard_rule=meta[5] if meta else (existing.is_hard_rule if existing else False),
+                source_section=existing.source_section if existing else "Investigator Verification",
+                source_type="HUMAN_VERIFIED",
+                source_page=existing.source_page if existing else None,
+                source_text=existing.source_text if existing else None,
+                extraction_method="human_review",
+                extraction_confidence=existing.extraction_confidence if existing else None,
+                confidence_calibrated=False,
+                validation_status="VALIDATED",
+                review_status="VERIFIED",
+                conflict_details=None,
+                verified_by=user.email,
+                verified_by_role=user.role,
+                verified_at=now_iso,
+            )
+        )
+        handled_cids.add(cid)
+
+    # Preserve non-conflicting verified narrative/custom criteria not explicitly removed
+    for cid, crit in existing_by_id.items():
+        if cid in handled_cids or cid in removed_ids:
+            continue
+        if crit.criterion_type == "CONFLICT" or crit.review_status in {"AMBIGUOUS", "UNEXTRACTED"}:
+            # Investigator resolved ambiguity by confirming omitted/updated filters above
+            continue
+        crit.source_type = "HUMAN_VERIFIED"
+        crit.extraction_method = "human_review"
+        crit.validation_status = "VALIDATED"
+        crit.review_status = "VERIFIED"
+        crit.conflict_details = None
+        crit.verified_by = user.email
+        crit.verified_by_role = user.role
+        crit.verified_at = now_iso
+        final_criteria.append(crit)
+
+    elig.structured_filters = updated_filters
+    elig.criteria = final_criteria
+    elig.has_unverified_criteria = False
+    elig.has_conflicting_criteria = False
+    elig.extraction_warnings = []
+    elig.missing_required_domains = []
+    elig.criteria_verified_by = user.email
+    elig.criteria_verified_at = now_iso
+
+    if proto.extraction_status in {
+        "partial_extraction",
+        "ocr_required",
+        "extraction_failed",
+        "gemini_structured",
+        "heuristic_fallback",
+    }:
+        proto.extraction_status = "human_verified"
+    if payload.notes:
+        proto.extraction_notes = payload.notes.strip()[:500]
+
+    with db_client.transaction() as tx:
+        tx.execute(
+            "UPDATE uploaded_protocols SET data_json = ? WHERE protocol_id = ?",
+            (proto.model_dump_json(), proto.protocol_id),
+        )
+
+    try:
+        from app.api.routes_audit import record_audit_event
+        record_audit_event(
+            user_id=user.id,
+            user_name=user.name,
+            user_role=user.role,
+            action="PROTOCOL_CRITERIA_VERIFIED",
+            resource_type="PROTOCOL",
+            resource_id=proto.protocol_id,
+            details=(
+                f"Investigator {user.name} ({user.role}) verified and saved {len(final_criteria)} "
+                f"eligibility criteria for protocol '{proto.title}' ({proto.protocol_id})."
+            ),
+        )
+    except Exception:
+        logger.exception("Failed to record audit event for protocol criteria verification")
+
+    return proto
 
 
 @router.post("/score-burden", response_model=PatientBurdenBreakdown)
@@ -699,11 +1095,14 @@ def _render_helvetica_fallback_pdf(
                 page.insert_text((indent, y), seg, fontsize=fontsize, fontname="helv", color=color)
                 y += 13.5
 
+    duration_label = f"{proto.study_duration_weeks} Weeks" if proto.study_duration_weeks is not None else "Unspecified"
+    enrollment_label = f"{proto.target_enrollment:,}" if proto.target_enrollment is not None else "Unspecified"
+
     page.draw_rect(fitz.Rect(0, 0, 595, 86), color=None, fill=(0.11, 0.12, 0.13))
     page.insert_text((44, 34), "PROTOCOLSHIELD FEASIBILITY & ATTRITION DOSSIER", fontsize=13, fontname="helv", color=(1, 1, 1))
     page.insert_text(
         (44, 54),
-        _pdf_safe_text(f"Study ID: {proto.protocol_id}   |   Phase: {proto.phase}   |   Duration: {proto.study_duration_weeks} Weeks"),
+        _pdf_safe_text(f"Study ID: {proto.protocol_id}   |   Phase: {proto.phase}   |   Duration: {duration_label}"),
         fontsize=9.5,
         fontname="helv",
         color=(0.85, 0.84, 0.82),
@@ -720,7 +1119,9 @@ def _render_helvetica_fallback_pdf(
     _draw_heading("1. Protocol Overview")
     _draw_lines(f"Title: {proto.title}", fontsize=10)
     _draw_lines(f"Indication: {proto.indication}   |   NCT ID: {proto.nct_id or 'Not Assigned'}")
-    _draw_lines(f"Target Enrollment: {proto.target_enrollment}   |   Extraction Status: {proto.extraction_status or 'extracted'}")
+    _draw_lines(f"Target Enrollment: {enrollment_label}   |   Extraction Status: {proto.extraction_status or 'extracted'}")
+    if proto.eligibility and proto.eligibility.has_unverified_criteria:
+        _draw_lines("Review Warning: Unverified or incomplete criteria detected; investigator verification required.", color=(0.65, 0.25, 0.15))
 
     _draw_heading("2. Tufts CSDD Patient Burden Index (PBI)")
     _draw_lines(
@@ -745,15 +1146,20 @@ def _render_helvetica_fallback_pdf(
         _draw_lines("Cohort funnel simulation was not attached to this export snapshot.")
 
     _draw_heading(f"4. Schedule of Assessments Summary ({len(proto.visits)} Visits)")
-    for v in proto.visits[:20]:
-        proc_names = ", ".join(p.name for p in v.procedures[:4])
-        extra = f" (+{len(v.procedures) - 4} more)" if len(v.procedures) > 4 else ""
-        _draw_lines(f"- Wk {v.week_number:>3} | {v.visit_name} ({v.total_clinic_minutes} min): {proc_names}{extra}", indent=52.0, fontsize=8.8)
+    if proto.visits:
+        for v in proto.visits[:20]:
+            proc_names = ", ".join(p.name for p in v.procedures[:4]) or "No procedures extracted"
+            extra = f" (+{len(v.procedures) - 4} more)" if len(v.procedures) > 4 else ""
+            _draw_lines(f"- Wk {v.week_number:>3} | {v.visit_name} ({v.total_clinic_minutes} min): {proc_names}{extra}", indent=52.0, fontsize=8.8)
+    else:
+        _draw_lines("No Schedule of Assessments visits were extracted from this document.")
 
     _draw_heading("5. Applied Protocol Amendments & Provenance Caveat")
     _draw_lines(
         f"Applied Amendments in Session: {', '.join(applied_amendment_ids) if applied_amendment_ids else 'None applied (baseline protocol)'}"
     )
+    if proto.eligibility and proto.eligibility.criteria_verified_by:
+        _draw_lines(f"Criteria Verified By: {proto.eligibility.criteria_verified_by} at {proto.eligibility.criteria_verified_at}")
     _draw_lines(
         "Provenance Notice: Cohort yields reflect ProtocolShield synthetic DuckDB data and deterministic burden formulas for protocol feasibility planning only.",
         fontsize=8.5,
@@ -781,7 +1187,7 @@ async def export_protocol_dossier_pdf(
 
     proto = payload.protocol
     burden = proto.burden or burden_engine.calculate_protocol_burden(
-        proto.visits, study_duration_weeks=proto.study_duration_weeks
+        proto.visits, study_duration_weeks=proto.study_duration_weeks or 52
     )
     funnel = payload.funnel_data or {}
     generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -822,28 +1228,41 @@ async def export_protocol_dossier_pdf(
             "<div style='margin: 3px 0 3px 8px; font-size: 8.8pt;'>"
             + _esc(
                 f"- Wk {v.week_number} | {v.visit_name} ({v.total_clinic_minutes} min): "
-                + ", ".join(p.name for p in v.procedures[:4])
+                + (", ".join(p.name for p in v.procedures[:4]) or "No procedures extracted")
                 + (f" (+{len(v.procedures) - 4} more)" if len(v.procedures) > 4 else "")
             )
             + "</div>"
             for v in proto.visits[:20]
-        )
+        ) or "<p>No Schedule of Assessments visits were extracted from this document.</p>"
         peak_wks = ", ".join(f"Wk {w}" for w in (burden.peak_burden_weeks or [])) or "None identified"
         amendments_text = ", ".join(payload.applied_amendment_ids) if payload.applied_amendment_ids else "None applied (baseline protocol)"
+        duration_label = f"{proto.study_duration_weeks} Weeks" if proto.study_duration_weeks is not None else "Unspecified"
+        enrollment_label = f"{proto.target_enrollment:,}" if proto.target_enrollment is not None else "Unspecified"
+        review_warn_html = (
+            "<p style='color: #a33b24; font-weight: bold;'>Review Warning: Unverified, conflicting, or incomplete criteria present — investigator verification required prior to clinical screening.</p>"
+            if proto.eligibility and proto.eligibility.has_unverified_criteria
+            else ""
+        )
+        verified_html = (
+            f"<br/><strong>Criteria Verified By:</strong> {_esc(proto.eligibility.criteria_verified_by)} ({_esc(proto.eligibility.criteria_verified_at)})"
+            if proto.eligibility and proto.eligibility.criteria_verified_by
+            else ""
+        )
 
         story_html = f"""
         <html>
         <body style="font-family: sans-serif; color: #333840; font-size: 9.5pt; line-height: 1.4;">
           <div style="background-color: #1c1f21; color: #ffffff; padding: 14px 18px; margin-bottom: 14px;">
             <div style="font-size: 13pt; font-weight: bold; margin-bottom: 4px;">PROTOCOLSHIELD FEASIBILITY &amp; ATTRITION DOSSIER</div>
-            <div style="font-size: 9.5pt; color: #d9d6d1;">Study ID: {_esc(proto.protocol_id)} &nbsp;|&nbsp; Phase: {_esc(proto.phase)} &nbsp;|&nbsp; Duration: {_esc(proto.study_duration_weeks)} Weeks</div>
+            <div style="font-size: 9.5pt; color: #d9d6d1;">Study ID: {_esc(proto.protocol_id)} &nbsp;|&nbsp; Phase: {_esc(proto.phase)} &nbsp;|&nbsp; Duration: {_esc(duration_label)}</div>
             <div style="font-size: 8.5pt; color: #b8b8b8; margin-top: 2px;">Prepared for: {_esc(user.name)} ({_esc(user.role.upper())}) &nbsp;|&nbsp; Generated UTC: {_esc(generated_utc)}</div>
           </div>
 
           <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">1. Protocol Overview</h2>
           <p><strong>Title:</strong> {_esc(proto.title)}<br/>
              <strong>Indication:</strong> {_esc(proto.indication)} &nbsp;|&nbsp; <strong>NCT ID:</strong> {_esc(proto.nct_id or 'Not Assigned')}<br/>
-             <strong>Target Enrollment:</strong> {_esc(proto.target_enrollment)} &nbsp;|&nbsp; <strong>Extraction Status:</strong> {_esc(proto.extraction_status or 'extracted')}</p>
+             <strong>Target Enrollment:</strong> {_esc(enrollment_label)} &nbsp;|&nbsp; <strong>Extraction Status:</strong> {_esc(proto.extraction_status or 'extracted')}{verified_html}</p>
+          {review_warn_html}
 
           <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">2. Tufts CSDD Patient Burden Index (PBI)</h2>
           <p>Composite PBI Score: {_esc(burden.composite_pbi_score)} / 100 ({_esc(burden.attrition_risk_tier)} Friction)<br/>

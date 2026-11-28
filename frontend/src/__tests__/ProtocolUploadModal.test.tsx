@@ -182,4 +182,58 @@ describe('ProtocolUploadModal template provenance, validation, and stale cancell
       { timeout: 2500 }
     );
   });
+
+  it('displays OCR warning notice rather than green extraction success when ocr_required is returned', async () => {
+    const ocrProto = {
+      protocol_id: 'PS-EXT-OCR-001',
+      title: 'Uploaded Protocol — scanned.pdf',
+      phase: 'Unspecified',
+      indication: 'Unspecified',
+      study_duration_weeks: null,
+      target_enrollment: null,
+      visits: [],
+      eligibility: {
+        inclusion_criteria: [],
+        exclusion_criteria: [],
+        structured_filters: {},
+        criteria: [],
+        extraction_warnings: ['No extractable text layer was detected in this PDF (image/scanned document; OCR required).'],
+        has_unverified_criteria: true,
+        has_conflicting_criteria: false,
+      },
+      extraction_status: 'ocr_required',
+    };
+
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/protocol/templates')) {
+        return Promise.resolve(new Response(JSON.stringify({ max_pdf_upload_mb: 25, templates: [] }), { status: 200 }));
+      }
+      if (url.includes('/api/v1/protocol/uploaded')) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      if (url.endsWith('/api/v1/protocol/upload')) {
+        return Promise.resolve(new Response(JSON.stringify(ocrProto), { status: 200 }));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onProtocolLoaded = vi.fn();
+    const { container } = render(
+      <ProtocolUploadModal onClose={vi.fn()} onProtocolLoaded={onProtocolLoaded} />
+    );
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const scannedPdf = new File(['%PDF-1.4\n' + 'x'.repeat(100)], 'scanned.pdf', {
+      type: 'application/pdf',
+    });
+    fireEvent.change(fileInput, { target: { files: [scannedPdf] } });
+    fireEvent.click(screen.getByRole('button', { name: /Extract & Analyze Protocol/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/OCR \/ Scanned PDF Detected/i)).toBeTruthy();
+    });
+    expect(screen.queryByText(/^Protocol Structure Extracted$/i)).toBeNull();
+  });
 });

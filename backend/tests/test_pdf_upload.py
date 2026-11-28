@@ -29,8 +29,16 @@ def test_pdf_parser_fallback_on_corrupt():
     parser = ProtocolPDFParser()
     result = parser.parse(b"corrupt non-pdf bytes", "corrupt.pdf")
     assert result.protocol_id.startswith("PS-EXT-")
-    assert len(result.visits) >= 3
+    assert result.extraction_status == "extraction_failed"
+    assert result.visits == []
+    assert result.study_duration_weeks is None
+    assert result.target_enrollment is None
+    assert result.eligibility.inclusion_criteria == []
+    assert result.eligibility.exclusion_criteria == []
+    assert result.eligibility.structured_filters == {}
+    assert result.eligibility.has_unverified_criteria is True
     assert result.burden is not None
+    assert result.burden.composite_pbi_score == 0.0
 
 
 def test_pdf_upload_non_pdf_rejected():
@@ -115,7 +123,7 @@ def test_pdf_parser_uses_gemini_semantic_extraction_when_non_tabular(monkeypatch
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((50, 60), "A Phase 3 Multicenter Study evaluating TargetX in Refractory Metastatic NSCLC.")
-    page.insert_text((50, 80), "Patients must be adults at least 18 years old with ECOG 0 or 1 and eGFR >= 50.")
+    page.insert_text((50, 80), "Patients must be adults at least 18 years old with ECOG 0 or 1 and adequate renal function.")
     page.insert_text((50, 100), "Participants visit at screening before Cycle 1 baseline, then return for cycle 2")
     page.insert_text((50, 120), "infusions and repeat radiographic imaging with safety monitoring over 52 weeks.")
     pdf_bytes = doc.tobytes()
@@ -176,6 +184,9 @@ def test_pdf_parser_uses_gemini_semantic_extraction_when_non_tabular(monkeypatch
     egfr_crit = next(c for c in parsed.eligibility.criteria if c.criterion_id == "CRIT-EGFR")
     assert egfr_crit.threshold == 50.0
     assert egfr_crit.validation_status == "AI_EXTRACTED"
+    assert egfr_crit.source_type == "AI_EXTRACTED"
+    assert egfr_crit.review_status == "NEEDS_REVIEW"
+    assert parsed.eligibility.has_unverified_criteria is True
     assert "Semantic extraction via Gemini" in (parsed.extraction_notes or "")
 
 
@@ -422,13 +433,19 @@ def test_upload_validates_empty_tiny_oversized_corrupt_and_password_protected_pd
         files={"file": ("valid_phase2.pdf", ok_bytes, "application/pdf")},
     )
     assert r_ok.status_code == 200
-    assert r_ok.json()["protocol_id"].startswith("PS-EXT-")
+    uploaded_id = r_ok.json()["protocol_id"]
+    assert uploaded_id.startswith("PS-EXT-")
 
-    # 6. Oversized upload exceeding ceiling -> 413
-    monkeypatch.setattr("app.api.routes_protocol.MAX_PDF_UPLOAD_BYTES", 256)
-    r_big = client.post(
-        "/api/v1/protocol/upload",
-        headers=headers,
-        files={"file": ("oversized.pdf", ok_bytes, "application/pdf")},
-    )
-    assert r_big.status_code == 413
+    try:
+        # 6. Oversized upload exceeding ceiling -> 413
+        monkeypatch.setattr("app.api.routes_protocol.MAX_PDF_UPLOAD_BYTES", 256)
+        r_big = client.post(
+            "/api/v1/protocol/upload",
+            headers=headers,
+            files={"file": ("oversized.pdf", ok_bytes, "application/pdf")},
+        )
+        assert r_big.status_code == 413
+    finally:
+        from app.db.duckdb_client import db_client
+        with db_client.transaction() as tx:
+            tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (uploaded_id,))

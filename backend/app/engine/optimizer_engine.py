@@ -106,8 +106,8 @@ class ProtocolOptimizationAdvisor:
         )
 
         # ── 1. Renal Function (eGFR) Calibration ──────────────────────────────
-        current_egfr = filters.get("min_egfr", 60.0)
-        if current_egfr >= 55.0:
+        current_egfr = filters.get("min_egfr")
+        if isinstance(current_egfr, (int, float)) and float(current_egfr) >= 55.0:
             test_filters = copy.deepcopy(filters)
             test_filters["min_egfr"] = 50.0
             rel_stats = _compute_demographic_counts(test_filters)
@@ -218,13 +218,13 @@ class ProtocolOptimizationAdvisor:
             )
 
         # ── 3. Stable Treated Central Nervous System (CNS) Metastases ────────
-        allow_brain_mets = filters.get("allow_stable_brain_mets", True)
+        allow_brain_mets = filters.get("allow_stable_brain_mets")
         has_cns_exclusion = any(
             "cns" in crit.lower() or "brain" in crit.lower()
             for crit in protocol.eligibility.exclusion_criteria
         )
 
-        if not allow_brain_mets or has_cns_exclusion:
+        if allow_brain_mets is False or has_cns_exclusion:
             test_filters = copy.deepcopy(filters)
             test_filters["allow_stable_brain_mets"] = True
             rel_stats = _compute_demographic_counts(test_filters)
@@ -359,6 +359,14 @@ class ProtocolOptimizationAdvisor:
                 else:
                     new_inclusions.append(inc)
             updated_protocol.eligibility.inclusion_criteria = new_inclusions
+            for crit in updated_protocol.eligibility.criteria:
+                if crit.criterion_id == "CRIT-EGFR":
+                    crit.threshold = 50.0
+                    crit.comparator = ">="
+                    crit.description = "Adequate renal function: eGFR >= 50 mL/min/1.73m2 (Amended AMD-01)"
+                    crit.source_type = "HUMAN_VERIFIED"
+                    crit.review_status = "VERIFIED"
+                    crit.validation_status = "VALIDATED"
 
         elif target.category == "STABLE_CNS":
             new_exclusions = []
@@ -368,6 +376,12 @@ class ProtocolOptimizationAdvisor:
                 else:
                     new_exclusions.append(exc)
             updated_protocol.eligibility.exclusion_criteria = new_exclusions
+            for crit in updated_protocol.eligibility.criteria:
+                if crit.criterion_id == "CRIT-CNS":
+                    crit.description = "Untreated/active CNS metastases excluded (stable treated permitted via AMD-03)"
+                    crit.source_type = "HUMAN_VERIFIED"
+                    crit.review_status = "VERIFIED"
+                    crit.validation_status = "VALIDATED"
 
         elif target.category == "RE_BIOPSY":
             if target.procedure_modifications:
@@ -393,7 +407,7 @@ class ProtocolOptimizationAdvisor:
 
         updated_burden = burden_engine.calculate_protocol_burden(
             updated_protocol.visits,
-            updated_protocol.study_duration_weeks,
+            updated_protocol.study_duration_weeks or 52,
         )
         updated_protocol.burden = updated_burden
 

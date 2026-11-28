@@ -78,13 +78,21 @@ export const BurdenOverviewTab: FC<BurdenOverviewTabProps> = ({
           label="Total Clinical Dwell Time"
           value={burden.total_clinic_hours}
           unit="hrs"
-          subtext={`${burden.total_study_visits} scheduled visits over ${protocol.study_duration_weeks} weeks`}
+          subtext={`${burden.total_study_visits} scheduled visits${
+            protocol.study_duration_weeks != null
+              ? ` over ${protocol.study_duration_weeks} weeks`
+              : ' (duration unspecified)'
+          }`}
           icon={Clock}
           variant="default"
         />
 
         <StatCard
-          label={`Modeled Wk ${protocol.study_duration_weeks} Retention`}
+          label={
+            protocol.study_duration_weeks != null
+              ? `Modeled Wk ${protocol.study_duration_weeks} Retention`
+              : 'Modeled Study Retention'
+          }
           value={endOfStudyRetention !== null && endOfStudyRetention !== undefined ? endOfStudyRetention : '—'}
           unit={endOfStudyRetention !== null && endOfStudyRetention !== undefined ? '%' : undefined}
           subtext={`Computed from PBI ${burden.composite_pbi_score} & ${burden.peak_burden_weeks.length} peak weeks`}

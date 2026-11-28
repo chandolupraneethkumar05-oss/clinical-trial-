@@ -164,4 +164,32 @@ describe('WhatIfSensitivityConsole error & abort handling', () => {
     await Promise.resolve();
     expect(screen.queryByText(/999/)).toBeNull();
   });
+
+  it('never labels unspecified protocol filters as Protocol baseline or (Base)', () => {
+    const unspecifiedProtocol: ClinicalProtocol = {
+      ...MOCK_PROTOCOL,
+      protocol_id: 'PS-EXT-UNSPECIFIED',
+      study_duration_weeks: null,
+      target_enrollment: null,
+      eligibility: {
+        inclusion_criteria: [],
+        exclusion_criteria: [],
+        structured_filters: {},
+      },
+    };
+
+    render(
+      <WhatIfSensitivityConsole
+        protocol={unspecifiedProtocol}
+        initialFunnel={INITIAL_FUNNEL}
+        initialRetention={INITIAL_RETENTION}
+        onSimulateFunnel={vi.fn()}
+        onCalculateRetention={vi.fn()}
+      />
+    );
+
+    expect(screen.getAllByText(/Not specified in protocol \(exploratory counterfactual\)/i).length).toBeGreaterThanOrEqual(4);
+    expect(screen.queryByText(/Protocol baseline:/i)).toBeNull();
+    expect(screen.queryByText(/\(Base\)/i)).toBeNull();
+  });
 });

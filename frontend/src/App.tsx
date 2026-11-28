@@ -1160,6 +1160,7 @@ export default function App() {
             onSwitchTemplate={handleSwitchTemplate}
             onUploadFile={handleUploadFile}
             onApplyAmendment={handleApplyAmendment}
+            onProtocolUpdated={handleProtocolLoaded}
             onUnauthorized={handleSessionExpired}
             appliedAmendmentIds={appliedAmendmentIds}
             auditEvents={auditEvents}

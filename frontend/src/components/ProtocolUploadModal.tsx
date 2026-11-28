@@ -8,6 +8,7 @@ import {
   FileText,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Loader2,
   Zap,
   FlaskConical,
@@ -324,7 +325,13 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
       }
       setLoadedProtocol(protocol);
       setUploadState('success');
-      const delay = protocol.extraction_status === 'heuristic_fallback' ? 1200 : 600;
+      const needsNoticeDelay =
+        protocol.extraction_status === 'heuristic_fallback' ||
+        protocol.extraction_status === 'ocr_required' ||
+        protocol.extraction_status === 'extraction_failed' ||
+        protocol.extraction_status === 'partial_extraction' ||
+        protocol.extraction_status === 'gemini_structured';
+      const delay = needsNoticeDelay ? 1200 : 600;
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       timeoutRef.current = setTimeout(() => {
         if (isMountedRef.current && reqId === activeReqIdRef.current) {
@@ -405,7 +412,13 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
       }
       setLoadedProtocol(protocol);
       setUploadState('success');
-      const delay = protocol.extraction_status === 'heuristic_fallback' ? 1200 : 600;
+      const needsNoticeDelay =
+        protocol.extraction_status === 'heuristic_fallback' ||
+        protocol.extraction_status === 'ocr_required' ||
+        protocol.extraction_status === 'extraction_failed' ||
+        protocol.extraction_status === 'partial_extraction' ||
+        protocol.extraction_status === 'gemini_structured';
+      const delay = needsNoticeDelay ? 1200 : 600;
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       timeoutRef.current = setTimeout(() => {
         if (isMountedRef.current && reqId === activeReqIdRef.current) {
@@ -528,26 +541,59 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
           </div>
         )}
 
-        {/* ── Success Flash ────────────────────────────────────────────────── */}
-        {uploadState === 'success' && (
-          <div className="absolute inset-0 z-20 bg-white flex flex-col items-center justify-center space-y-3 px-6 text-center">
-            <CheckCircle2 className="h-12 w-12 text-sage-500 animate-pulse" />
-            <p className="font-serif font-bold text-sm text-charcoal-900">
-              {loadedProtocol?.extraction_status === 'heuristic_fallback'
-                ? 'Protocol Initialized with Baseline Schedule'
-                : loadedProtocol?.extraction_status === 'gemini_structured'
-                ? 'Protocol Parsed via Gemini Semantic Extraction'
-                : 'Protocol Structure Extracted'}
-            </p>
-            <p className="text-xs text-charcoal-500">
-              {loadedProtocol?.extraction_status === 'heuristic_fallback'
-                ? 'Sparse tables detected. Standard Phase II/III oncology baseline parameters loaded.'
-                : loadedProtocol?.extraction_status === 'gemini_structured'
-                ? 'Recovered structured visits and eligibility rules from unstructured protocol text.'
-                : 'Loading interactive workspace…'}
-            </p>
-          </div>
-        )}
+        {/* ── Extraction Result Flash ───────────────────────────────────────── */}
+        {uploadState === 'success' && (() => {
+          const st = loadedProtocol?.extraction_status;
+          const isOcrOrFailed = st === 'ocr_required' || st === 'extraction_failed';
+          const isWarning =
+            isOcrOrFailed ||
+            st === 'partial_extraction' ||
+            st === 'gemini_structured' ||
+            st === 'heuristic_fallback' ||
+            Boolean(loadedProtocol?.eligibility?.has_conflicting_criteria);
+
+          const heading =
+            st === 'ocr_required'
+              ? 'OCR / Scanned PDF Detected — Review Required'
+              : st === 'extraction_failed'
+              ? 'Protocol Extraction Incomplete — Manual Review Required'
+              : st === 'partial_extraction'
+              ? 'Partial Protocol Extracted — Review Required'
+              : st === 'gemini_structured'
+              ? 'AI-Assisted Extraction — Verification Required'
+              : st === 'heuristic_fallback'
+              ? 'Protocol Extraction Incomplete'
+              : loadedProtocol?.eligibility?.has_conflicting_criteria
+              ? 'Protocol Extracted with Conflicting Rules — Review Required'
+              : 'Protocol Structure Extracted';
+
+          const body =
+            st === 'ocr_required'
+              ? 'No digital text was detected in this PDF. No clinical criteria were invented; open Studio to review or enter criteria.'
+              : st === 'extraction_failed'
+              ? 'Eligibility criteria or SoA tables could not be reliably extracted. Missing criteria remain unspecified.'
+              : st === 'partial_extraction'
+              ? 'Some eligibility criteria or Schedule of Assessments visits were omitted or unextracted. Human review is required.'
+              : st === 'gemini_structured'
+              ? 'AI-extracted visits and criteria require investigator verification before authoritative screening.'
+              : loadedProtocol?.eligibility?.has_conflicting_criteria
+              ? 'Conflicting thresholds were detected across sections and require investigator resolution.'
+              : 'Loading interactive workspace…';
+
+          return (
+            <div className="absolute inset-0 z-20 bg-white flex flex-col items-center justify-center space-y-3 px-6 text-center">
+              {isOcrOrFailed ? (
+                <AlertCircle className="h-12 w-12 text-red-500" />
+              ) : isWarning ? (
+                <AlertTriangle className="h-12 w-12 text-amber-500" />
+              ) : (
+                <CheckCircle2 className="h-12 w-12 text-sage-500 animate-pulse" />
+              )}
+              <p className="font-serif font-bold text-sm text-charcoal-900">{heading}</p>
+              <p className="text-xs text-charcoal-600 max-w-md">{body}</p>
+            </div>
+          );
+        })()}
 
         {/* ── Body ──────────────────────────────────────────────────────────── */}
         <div className="p-6 space-y-6">

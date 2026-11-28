@@ -135,8 +135,13 @@ def test_active_brain_metastases_hard_exclusion_unconditional_not_eligible(patie
     assert resp.status_code == 200
     data = resp.json()
 
-    # Verify that all trials evaluate to NOT_ELIGIBLE due to active brain mets
-    for match in data["matches"]:
+    # Verify that every protocol specifying CNS exclusion evaluates to NOT_ELIGIBLE
+    # and no unverified uploaded protocol without CNS clause can falsely qualify as eligible
+    sample_matches = [
+        m for m in data["matches"] if m["protocol_id"] in {"PS-ONC-2026-001", "PS-ONC-2026-002", "PS-ONC-2026-003"}
+    ]
+    assert len(sample_matches) == 3
+    for match in sample_matches:
         assert match["match_status"] == "NOT_ELIGIBLE", (
             f"Trial {match['protocol_id']} allowed active brain mets! Status was {match['match_status']}"
         )
@@ -144,6 +149,8 @@ def test_active_brain_metastases_hard_exclusion_unconditional_not_eligible(patie
         assert cns_check is not None
         assert cns_check["passed"] is False
         assert "HARD EXCLUSION" in cns_check["impact_note"]
+    for match in data["matches"]:
+        assert match["match_status"] in {"NOT_ELIGIBLE", "REQUIRES_REVIEW"}
 
 
 def test_active_autoimmune_hard_exclusion_evaluates_not_eligible(patient_token):
@@ -245,21 +252,22 @@ def test_missing_clinical_data_yields_requires_review_never_pass(patient_token):
     assert resp.status_code == 200
     data = resp.json()
     for match in data["matches"]:
-        # When critical labs are missing, match_status cannot be POTENTIALLY_ELIGIBLE
+        # When critical labs are missing, match_status cannot be POTENTIALLY_ELIGIBLE or verified eligible
         assert match["match_status"] in ["REQUIRES_REVIEW", "NOT_ELIGIBLE"]
-        assert match["match_status"] != "POTENTIALLY_ELIGIBLE"
+        assert match["match_status"] not in ["POTENTIALLY_ELIGIBLE", "INVESTIGATOR_VERIFIED_ELIGIBLE"]
 
-        # ALT criterion check must be UNKNOWN and passed=False
-        alt_check = next((c for c in match["criteria_breakdown"] if "ALT" in c["criterion"]), None)
-        assert alt_check is not None
-        assert alt_check["status"] == "UNKNOWN"
-        assert alt_check["passed"] is False
+    # For protocols specifying hepatic ALT and total bilirubin cutoffs (NSCLC PS-ONC-2026-001),
+    # omitting patient labs must evaluate those checks as UNKNOWN and passed=False
+    nsclc_match = next(m for m in data["matches"] if m["protocol_id"] == "PS-ONC-2026-001")
+    alt_check = next((c for c in nsclc_match["criteria_breakdown"] if "ALT" in c["criterion"]), None)
+    assert alt_check is not None
+    assert alt_check["status"] == "UNKNOWN"
+    assert alt_check["passed"] is False
 
-        # Bilirubin criterion check must be UNKNOWN and passed=False
-        bili_check = next((c for c in match["criteria_breakdown"] if "Bilirubin" in c["criterion"]), None)
-        assert bili_check is not None
-        assert bili_check["status"] == "UNKNOWN"
-        assert bili_check["passed"] is False
+    bili_check = next((c for c in nsclc_match["criteria_breakdown"] if "Bilirubin" in c["criterion"]), None)
+    assert bili_check is not None
+    assert bili_check["status"] == "UNKNOWN"
+    assert bili_check["passed"] is False
 
 
 def test_high_numerical_score_cannot_override_mandatory_criteria_failure(patient_token):
@@ -293,9 +301,16 @@ def test_high_numerical_score_cannot_override_mandatory_criteria_failure(patient
     )
     assert resp.status_code == 200
     data = resp.json()
-    # All trials must evaluate to NOT_ELIGIBLE (either due to stage mismatch or prior lines)
-    for match in data["matches"]:
+    # Canonical Stage-restricted protocols must evaluate to NOT_ELIGIBLE
+    sample_matches = [
+        m for m in data["matches"] if m["protocol_id"] in {"PS-ONC-2026-001", "PS-ONC-2026-002", "PS-ONC-2026-003"}
+    ]
+    assert len(sample_matches) == 3
+    for match in sample_matches:
         assert match["match_status"] == "NOT_ELIGIBLE"
+    # Any unverified uploaded protocol without stage rule must still never falsely pass as verified eligible
+    for match in data["matches"]:
+        assert match["match_status"] in {"NOT_ELIGIBLE", "REQUIRES_REVIEW"}
 
     # Specifically for Stage IV protocols (NSCLC and TNBC), the stage criterion itself must FAIL
     stage_iv_matches = [m for m in data["matches"] if m["protocol_id"] in ["PS-ONC-2026-001", "PS-ONC-2026-002"]]

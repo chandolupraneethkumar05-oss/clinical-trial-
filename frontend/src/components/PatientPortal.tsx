@@ -39,12 +39,18 @@ export interface CriterionCheck {
   criterion: string;
   category: string;
   status?: 'PASS' | 'FAIL' | 'UNKNOWN' | 'NEEDS_INVESTIGATOR_REVIEW';
+  evaluation_state?: 'ELIGIBLE' | 'INELIGIBLE' | 'NEEDS_REVIEW' | 'INSUFFICIENT_INFORMATION' | string;
   passed: boolean;
   patient_value: string;
   required_threshold: string;
   impact_note: string;
   is_hard_rule?: boolean;
   is_mandatory?: boolean;
+  source_type?: string;
+  source_page?: number | null;
+  source_text?: string | null;
+  review_status?: string;
+  conflict_details?: string | null;
 }
 
 export interface TrialMatch {
@@ -62,19 +68,24 @@ export interface TrialMatch {
     | 'BORDERLINE'
     | 'INELIGIBLE';
   match_status_label?: string;
+  evaluation_state?: 'ELIGIBLE' | 'INELIGIBLE' | 'NEEDS_REVIEW' | 'INSUFFICIENT_INFORMATION' | string;
   eligibility_classification?: string;
+  protocol_source_type?: 'SYNTHETIC_DEMO' | 'UPLOADED_PROTOCOL' | string;
   is_investigator_verified?: boolean;
-  match_score_pct: number;
+  match_score_pct: number | null;
   passed_criteria_count: number;
   total_criteria_count: number;
+  has_unverified_protocol_criteria?: boolean;
+  has_conflicting_protocol_criteria?: boolean;
+  protocol_review_warnings?: string[];
   criteria_breakdown: CriterionCheck[];
   recruitment_acceleration_opportunity?: string;
   patient_burden_summary: {
-    pbi_score: number;
+    pbi_score: number | null;
     attrition_risk_tier: string;
     total_study_visits: number;
-    study_duration_weeks?: number;
-    total_clinic_hours: number;
+    study_duration_weeks?: number | null;
+    total_clinic_hours: number | null;
     travel_distance_miles: number | null;
     telehealth_eligible_visits: number;
   };
@@ -1336,6 +1347,12 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                     ? 'bg-amber-100 text-amber-800 border-amber-200'
                     : 'bg-red-50 text-red-700 border-red-200';
 
+                  const isInsufficient = trial.evaluation_state === 'INSUFFICIENT_INFORMATION';
+                  const scoreDisplay =
+                    trial.match_score_pct !== null && trial.match_score_pct !== undefined
+                      ? `${trial.match_score_pct}% Match`
+                      : 'Incomplete — Review Pending';
+
                   const badgeText =
                     trial.match_status_label ||
                     (isVerifiedEligible
@@ -1344,6 +1361,8 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                       ? responseProvenance === 'synthetic_demo'
                         ? 'Preliminary Match (Synthetic Demo)'
                         : 'Preliminary Match (Patient-Reported — Unverified)'
+                      : isInsufficient
+                      ? '⚠ Insufficient Information — Review Required'
                       : isBorderline
                       ? '⚡ Requires Investigator Review'
                       : '✕ Not Eligible');
@@ -1356,24 +1375,52 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                       {/* Trial Card Header */}
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-linen-200">
                         <div>
-                          <div className="flex items-center space-x-2 font-mono text-[10px]">
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
                             <span className="font-bold text-charcoal-500">{trial.protocol_id}</span>
                             <span>•</span>
                             <span className="text-charcoal-600">{trial.phase}</span>
                             <span>•</span>
                             <span className="text-charcoal-600">{trial.indication}</span>
+                            {trial.protocol_source_type === 'SYNTHETIC_DEMO' && (
+                              <span className="px-1.5 py-0.5 rounded bg-linen-100 border border-linen-300 text-charcoal-600 font-semibold">
+                                SYNTHETIC DEMO PROTOCOL
+                              </span>
+                            )}
                           </div>
                           <h3 className="font-serif font-bold text-base text-charcoal-900 mt-1 leading-snug">
                             {trial.title}
                           </h3>
                         </div>
 
-                        <div className="flex items-center space-x-2 self-start sm:self-auto">
+                        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                          <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold border border-linen-300 bg-linen-50 text-charcoal-700">
+                            {scoreDisplay}
+                          </span>
                           <span className={`px-3 py-1 rounded-full text-xs font-bold font-mono border ${badgeStyle}`}>
                             {badgeText}
                           </span>
                         </div>
                       </div>
+
+                      {(trial.has_unverified_protocol_criteria ||
+                        trial.has_conflicting_protocol_criteria ||
+                        (trial.protocol_review_warnings && trial.protocol_review_warnings.length > 0)) && (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-950 space-y-1">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <AlertCircle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                            <span>
+                              {trial.has_conflicting_protocol_criteria
+                                ? 'Protocol Contains Conflicting Eligibility Rules — Investigator Verification Required'
+                                : 'Protocol Contains Unverified / Incomplete Extraction — Human Review Required'}
+                            </span>
+                          </div>
+                          {trial.protocol_review_warnings?.slice(0, 3).map((warn, wIdx) => (
+                            <p key={wIdx} className="text-[11px] text-amber-900 pl-5 leading-snug">
+                              {warn}
+                            </p>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Criteria Status Breakdown */}
                       <div className="space-y-2">
@@ -1422,6 +1469,14 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                                     Patient value: {c.patient_value} (Required: {c.required_threshold})
                                   </span>
                                   <p className="text-[10px] mt-0.5 opacity-90 leading-tight">{c.impact_note}</p>
+                                  {c.conflict_details && (
+                                    <p className="text-[10px] mt-0.5 font-mono text-red-800">{c.conflict_details}</p>
+                                  )}
+                                  {c.source_type && c.source_type !== 'SYNTHETIC_DEMO' && (
+                                    <span className="text-[9px] font-mono opacity-75 block mt-0.5">
+                                      Source: {c.source_type}{c.source_page ? ` (p. ${c.source_page})` : ''} • {c.review_status || 'NEEDS_REVIEW'}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -1452,14 +1507,18 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                             {trial.patient_burden_summary.total_study_visits}
                           </span>
                           <span className="text-[9px] text-charcoal-500 block">
-                            {trial.patient_burden_summary.study_duration_weeks ?? 52} Study Weeks
+                            {trial.patient_burden_summary.study_duration_weeks != null
+                              ? `${trial.patient_burden_summary.study_duration_weeks} Study Weeks`
+                              : 'Duration Unspecified'}
                           </span>
                         </div>
 
                         <div className="p-2.5 bg-linen-50 rounded-xl border border-linen-200">
                           <span className="text-[9px] text-charcoal-400 block">CLINIC DWELL</span>
                           <span className="font-serif text-lg font-bold text-charcoal-900">
-                            {Math.round(trial.patient_burden_summary.total_clinic_hours)}h
+                            {trial.patient_burden_summary.total_clinic_hours != null
+                              ? `${Math.round(trial.patient_burden_summary.total_clinic_hours)}h`
+                              : '—'}
                           </span>
                           <span className="text-[9px] text-charcoal-500 block">Cumulative Care</span>
                         </div>

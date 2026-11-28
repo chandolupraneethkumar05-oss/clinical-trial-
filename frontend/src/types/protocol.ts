@@ -31,32 +31,65 @@ export interface BurdenBreakdown {
   clinical_risk_rationale: string;
 }
 
+export interface StructuredCriterion {
+  criterion_id: string;
+  description: string;
+  criterion_type: string;
+  clinical_parameter: string;
+  comparator?: string;
+  threshold?: unknown;
+  unit?: string | null;
+  is_required?: boolean;
+  is_hard_rule?: boolean;
+  source_section?: string | null;
+  source_type?: 'PDF_EXTRACTED' | 'AI_EXTRACTED' | 'HUMAN_VERIFIED' | 'SYNTHETIC_DEMO' | 'UNKNOWN' | string;
+  source_page?: number | null;
+  source_text?: string | null;
+  extraction_method?: string;
+  extraction_confidence?: number | null;
+  confidence_calibrated?: boolean;
+  validation_status: string;
+  review_status?: 'VERIFIED' | 'NEEDS_REVIEW' | 'UNEXTRACTED' | 'AMBIGUOUS' | string;
+  conflict_details?: string | null;
+  verified_by?: string | null;
+  verified_by_role?: string | null;
+  verified_at?: string | null;
+}
+
 export interface ClinicalProtocol {
   protocol_id: string;
-  nct_id?: string;
+  nct_id?: string | null;
   title: string;
   phase: string;
   indication: string;
-  study_duration_weeks: number;
-  target_enrollment: number;
+  study_duration_weeks: number | null;
+  target_enrollment: number | null;
   visits: Visit[];
   eligibility: {
     inclusion_criteria: string[];
     exclusion_criteria: string[];
     structured_filters: Record<string, any>;
-    criteria?: Array<{
-      criterion_id: string;
-      description: string;
-      criterion_type: string;
-      clinical_parameter: string;
-      extraction_confidence: number;
-      validation_status: string;
-    }>;
+    criteria?: StructuredCriterion[];
+    extraction_warnings?: string[];
+    has_unverified_criteria?: boolean;
+    has_conflicting_criteria?: boolean;
+    missing_required_domains?: string[];
+    criteria_verified_by?: string | null;
+    criteria_verified_at?: string | null;
   };
   burden: BurdenBreakdown;
   source_filename?: string;
   extracted_page_count?: number;
-  extraction_status?: 'extracted' | 'gemini_structured' | 'heuristic_fallback';
+  extraction_status?:
+    | 'extracted'
+    | 'gemini_structured'
+    | 'partial_extraction'
+    | 'ocr_required'
+    | 'extraction_failed'
+    | 'human_verified'
+    | 'synthetic_demo'
+    | 'heuristic_fallback'
+    | string;
   extraction_notes?: string;
 }
 

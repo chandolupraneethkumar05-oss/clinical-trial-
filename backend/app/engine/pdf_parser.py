@@ -130,51 +130,122 @@ def _detect_procedures_in_line(line: str) -> list[str]:
 
 
 def _extract_egfr(text: str) -> Optional[float]:
-    """Extracts eGFR threshold from eligibility text."""
-    patterns = [
-        r"egfr\s*[≥>=]+\s*(\d+)",
-        r"creatinine\s+clearance\s*[≥>=]+\s*(\d+)",
-        r"clcr\s*[≥>=]+\s*(\d+)",
-        r"gfr\s*[≥>=]+\s*(\d+)",
+    """Extracts explicit eGFR / CrCl threshold from eligibility text, or None if unspecified."""
+    matches = _extract_egfr_candidates(text)
+    if not matches:
+        return None
+    distinct = sorted({m[0] for m in matches})
+    if len(distinct) > 1:
+        return None
+    return distinct[0]
+
+
+def _extract_egfr_candidates(text: str) -> list[tuple[float, str, str]]:
+    """Returns list of (value, comparator_note, matched_snippet) for explicit renal thresholds."""
+    results: list[tuple[float, str, str]] = []
+    seen_vals: list[tuple[float, str]] = []
+    include_patterns = [
+        (r"(?:e?gfr|creatinine\s+clearance|clcr|crcl)\s*(?:\([^)]*\))?\s*(?:of\s+)?(?:[≥>]=?|at\s+least)\s*(\d+(?:\.\d+)?)", ">="),
+        (r"(?:e?gfr|creatinine\s+clearance|clcr|crcl)\s*(?:\([^)]*\))?\s*(?:<=|<|below|under)\s*(\d+(?:\.\d+)?)", "excl_<"),
     ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE)
-        if m:
-            return float(m.group(1))
-    return None
+    for pat, comp in include_patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = float(m.group(1))
+            if 10.0 <= val <= 200.0:
+                snippet = text[max(0, m.start() - 20):min(len(text), m.end() + 30)].strip()
+                key = (val, comp)
+                if key not in seen_vals:
+                    seen_vals.append(key)
+                    results.append((val, comp, snippet))
+    return results
 
 
 def _extract_ecog(text: str) -> Optional[int]:
-    """Extracts ECOG PS threshold from eligibility text."""
-    patterns = [
-        r"ecog\s+(?:ps|performance\s+status)?\s*(?:of\s+)?[0≤<=]?\s*[-–]?\s*(\d)\s*(?:or\s+\d)?",
-        r"ecog\s*[≤<]=?\s*(\d)",
-        r"performance\s+status\s*[≤<]=?\s*(\d)",
-        r"karnofsky.*?[≥>]=?\s*(\d{2})",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE)
-        if m:
+    """Extracts explicit ECOG PS threshold from eligibility text, or None if unspecified."""
+    matches = _extract_ecog_candidates(text)
+    if not matches:
+        return None
+    distinct = sorted({m[0] for m in matches})
+    if len(distinct) > 1:
+        return None
+    return distinct[0]
+
+
+def _extract_ecog_candidates(text: str) -> list[tuple[int, str, str]]:
+    """Returns list of (max_ecog, method_note, matched_snippet) without fabricating defaults."""
+    candidates: list[tuple[int, str, str]] = []
+    range_pat = r"ecog\s*(?:ps|performance\s+status)?\s*(?:score\s+)?(?:of\s+)?0\s*(?:,|[-–]|to|or)\s*(?:1\s*(?:,|or)\s*)?([0-4])\b"
+    le_pat = r"(?:ecog(?:\s+(?:ps|performance\s+status))?|performance\s+status)\s*(?:[≤<]=?)\s*([0-4])\b"
+    eq_pat = r"ecog\s*(?:ps|performance\s+status)?\s*(?:score\s+)?(?:of\s+|=\s*)([0-4])\b"
+    kps_pat = r"karnofsky.*?(?:[≥>]=?)\s*(\d{2,3})\b"
+
+    for pat, note in ((range_pat, "explicit"), (le_pat, "explicit"), (eq_pat, "explicit")):
+        for m in re.finditer(pat, text, re.IGNORECASE):
             val = int(m.group(1))
-            # Karnofsky → ECOG rough conversion
-            if val >= 70:
-                return 1
-            return min(val, 2)
-    return None
+            if 0 <= val <= 4:
+                snippet = text[max(0, m.start() - 15):min(len(text), m.end() + 25)].strip()
+                if not any(existing[0] == val and existing[1] == note for existing in candidates):
+                    candidates.append((val, note, snippet))
+
+    if not candidates:
+        for m in re.finditer(kps_pat, text, re.IGNORECASE):
+            kps = int(m.group(1))
+            approx_ecog = 1 if kps >= 70 else 2
+            snippet = text[max(0, m.start() - 15):min(len(text), m.end() + 25)].strip()
+            candidates.append((approx_ecog, "karnofsky_proxy", snippet))
+    return candidates
 
 
 def _extract_age_range(text: str) -> tuple[Optional[int], Optional[int]]:
-    """Extracts min/max age from eligibility text."""
-    min_age = max_age = None
-    m = re.search(r"(?:age|aged)\s*[≥>]=?\s*(\d{2})", text, re.IGNORECASE)
-    if m:
-        min_age = int(m.group(1))
-    m = re.search(r"(?:age|aged)\s*[≤<]=?\s*(\d{2})", text, re.IGNORECASE)
-    if m:
-        max_age = int(m.group(1))
-    if min_age is None:
-        min_age = 18
+    """Extracts explicit min/max age from eligibility text; never invents age 18 when unspecified."""
+    min_vals, max_vals = _extract_age_candidates(text)
+    min_age = min_vals[0][0] if len({v[0] for v in min_vals}) == 1 else None
+    max_age = max_vals[0][0] if len({v[0] for v in max_vals}) == 1 else None
     return min_age, max_age
+
+
+def _extract_age_candidates(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Returns (min_age_matches, max_age_matches) as tuples of (value, snippet)."""
+    min_matches: list[tuple[int, str]] = []
+    max_matches: list[tuple[int, str]] = []
+
+    range_pats = [
+        r"(?:age|aged)\s*(?:of\s+)?(\d{1,3})\s*(?:to|[-–])\s*(\d{1,3})\s*(?:years?|yrs?)?",
+        r"(?:age|aged)\s*[≥>]=?\s*(\d{1,3})\s*(?:years?|yrs?)?\s*(?:and|to)\s*[≤<]=?\s*(\d{1,3})\s*(?:years?|yrs?)?",
+    ]
+    for pat in range_pats:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            lo, hi = int(m.group(1)), int(m.group(2))
+            snip = text[max(0, m.start() - 10):min(len(text), m.end() + 20)].strip()
+            if 0 <= lo <= 120 and not any(v[0] == lo for v in min_matches):
+                min_matches.append((lo, snip))
+            if 0 <= hi <= 120 and not any(v[0] == hi for v in max_matches):
+                max_matches.append((hi, snip))
+
+    min_only_pats = [
+        r"(?:age|aged)\s*(?:[≥>]=?|at\s+least|minimum\s+of)\s*(\d{1,3})\b",
+        r"at\s+least\s+(\d{1,3})\s+(?:years?|yrs?)\s+of\s+age",
+        r"(\d{1,3})\s*(?:years?|yrs?)\s*(?:of\s+age\s+)?or\s+older",
+    ]
+    for pat in min_only_pats:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = int(m.group(1))
+            snip = text[max(0, m.start() - 10):min(len(text), m.end() + 20)].strip()
+            if 0 <= val <= 120 and not any(v[0] == val for v in min_matches):
+                min_matches.append((val, snip))
+
+    max_only_pats = [
+        r"(?:age|aged|and)\s*(?:[≤<]=?)\s*(\d{1,3})\s*(?:years?|yrs?)?",
+        r"(\d{1,3})\s*(?:years?|yrs?)\s*(?:of\s+age\s+)?or\s+younger",
+    ]
+    for pat in max_only_pats:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            val = int(m.group(1))
+            snip = text[max(0, m.start() - 10):min(len(text), m.end() + 20)].strip()
+            if 0 <= val <= 120 and not any(v[0] == val for v in max_matches):
+                max_matches.append((val, snip))
+
+    return min_matches, max_matches
 
 
 def _infer_week_number(label: str, fallback_week: int) -> int:
@@ -211,20 +282,67 @@ def _cell_is_marked(cell: Optional[str]) -> bool:
 class ProtocolPDFParser:
     """
     Extracts ClinicalTrialProtocol data from raw PDF bytes using PyMuPDF text extraction
-    plus pdfplumber structured SoA table detection. Degrades gracefully on sparse PDFs.
+    plus pdfplumber structured SoA table detection.
+    Preserves exact document provenance, page numbers, conflicts, and unextracted/OCR states
+    without silently fabricating clinical eligibility criteria.
     """
 
     def parse(self, file_bytes: bytes, filename: str) -> ClinicalTrialProtocol:
         if not PYMUPDF_AVAILABLE:
-            return self._fallback_protocol(filename, reason="PyMuPDF not available")
+            return self._unextracted_protocol(
+                filename,
+                status="extraction_failed",
+                page_count=0,
+                reason="PyMuPDF PDF engine is unavailable on this server.",
+            )
 
+        page_count = 0
+        page_texts: list[str] = []
+        has_images = False
         try:
             doc = fitz.open(stream=file_bytes, filetype="pdf")
             page_count = len(doc)
-            full_text = "\n".join(page.get_text() for page in doc)
+            for page in doc:
+                page_texts.append(page.get_text() or "")
+                if not has_images:
+                    try:
+                        has_images = bool(page.get_images(full=False))
+                    except Exception:
+                        pass
             doc.close()
         except Exception as e:
-            return self._fallback_protocol(filename, reason=f"PDF read error: {e}")
+            return self._unextracted_protocol(
+                filename,
+                status="extraction_failed",
+                page_count=0,
+                reason=f"PDF could not be read: {e}",
+            )
+
+        if page_count == 0:
+            return self._unextracted_protocol(
+                filename,
+                status="extraction_failed",
+                page_count=0,
+                reason="Uploaded PDF contains zero pages.",
+            )
+
+        full_text = "\n".join(page_texts)
+        stripped_len = len(full_text.strip())
+        if stripped_len == 0 or (stripped_len < 80 and has_images):
+            return self._unextracted_protocol(
+                filename,
+                status="ocr_required",
+                page_count=page_count,
+                reason=(
+                    "Scanned or image-only PDF detected (no searchable digital text extracted, and OCR is not enabled on this server). "
+                    "Please upload an OCR-processed PDF or verify clinical criteria manually before screening."
+                ),
+            )
+
+        page_lines: list[tuple[int, str]] = []
+        for page_idx, p_text in enumerate(page_texts, start=1):
+            for raw_line in p_text.splitlines():
+                page_lines.append((page_idx, raw_line))
 
         table_visits = self._extract_visits_from_pdf_tables(file_bytes)
         return self._parse_text(
@@ -233,6 +351,7 @@ class ProtocolPDFParser:
             page_count,
             file_bytes=file_bytes,
             table_visits=table_visits,
+            page_lines=page_lines,
         )
 
     def _extract_visits_from_pdf_tables(self, file_bytes: bytes) -> list[ProtocolVisit]:
@@ -313,6 +432,55 @@ class ProtocolPDFParser:
             for idx, (title, wk, procs) in enumerate(visits_by_col[:20], start=1)
         ]
 
+    def _find_evidence_location(
+        self,
+        page_lines: list[tuple[int, str]],
+        pattern: str,
+        default_page: int = 1,
+        fallback_pattern: Optional[str] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Locates first matching snippet and 1-based page number from parsed page lines."""
+        for page_num, line in page_lines:
+            normalized = re.sub(r"\s+", " ", line).strip()
+            if re.search(pattern, normalized, re.IGNORECASE):
+                return page_num, normalized[:240]
+        if fallback_pattern:
+            for page_num, line in page_lines:
+                normalized = re.sub(r"\s+", " ", line).strip()
+                if re.search(fallback_pattern, normalized, re.IGNORECASE):
+                    return page_num, normalized[:240]
+        return (default_page if page_lines else None), None
+
+    def _extract_lab_cutoff(
+        self,
+        text: str,
+        page_lines: list[tuple[int, str]],
+        patterns: list[tuple[str, float, float, float]],
+    ) -> tuple[Optional[float], Optional[int], Optional[str], Optional[str]]:
+        """
+        Extracts a bounded numeric lab threshold from patterns = [(regex, scale, lo, hi)].
+        Returns (value, source_page, source_text, conflict_details).
+        """
+        found: list[tuple[float, Optional[int], str]] = []
+        for pat, scale, lo, hi in patterns:
+            for m in re.finditer(pat, text, re.IGNORECASE):
+                raw_num = float(m.group(1).replace(",", ""))
+                val = raw_num * scale
+                if scale > 1.0 and raw_num > 50.0:
+                    # Value already expressed per uL (e.g., 1500/uL vs 1.5 x 10^9/L)
+                    val = raw_num
+                if lo <= val <= hi:
+                    pg, line_snip = self._find_evidence_location(page_lines, re.escape(m.group(0)))
+                    snip = line_snip or text[max(0, m.start() - 15):min(len(text), m.end() + 25)].strip()
+                    if not any(abs(existing[0] - val) < 1e-6 for existing in found):
+                        found.append((val, pg, snip))
+        if not found:
+            return None, None, None, None
+        if len(found) > 1:
+            vals_desc = ", ".join(str(x[0]) for x in found)
+            return None, found[0][1], found[0][2], f"Conflicting lab thresholds detected: {vals_desc}"
+        return found[0][0], found[0][1], found[0][2], None
+
     def _parse_text(
         self,
         full_text: str,
@@ -320,164 +488,669 @@ class ProtocolPDFParser:
         page_count: int,
         file_bytes: Optional[bytes] = None,
         table_visits: Optional[list[ProtocolVisit]] = None,
+        page_lines: Optional[list[tuple[int, str]]] = None,
     ) -> ClinicalTrialProtocol:
         lines = full_text.splitlines()
+        tracked_lines = page_lines if page_lines is not None else [(1, ln) for ln in lines]
 
-        # ── 1. Title & metadata extraction ───────────────────────────────────
+        # ── 1. Title & metadata extraction (never fabricate unrecognized clinical claims) ─
         title = self._extract_title(lines, filename)
         phase = self._extract_phase(full_text)
         indication = self._extract_indication(full_text)
+        target_enrollment = self._extract_enrollment(full_text)
 
         # ── 2. Section segmentation ───────────────────────────────────────────
         sections = self._segment_sections(lines)
+        inclusion = self._extract_criteria_bullets(sections.get("inclusion", []), "inclusion")
+        exclusion = self._extract_criteria_bullets(sections.get("exclusion", []), "exclusion")
 
-        # ── 3. Eligibility criteria & biomarker extraction ───────────────────
-        inclusion = self._extract_criteria_bullets(
-            sections.get("inclusion", []), "inclusion"
+        elig_lines = sections.get("inclusion", []) + sections.get("exclusion", [])
+        eligibility_text = "\n".join(elig_lines) if elig_lines else full_text[:18000]
+        elig_page_lines = [
+            (pg, ln) for pg, ln in tracked_lines if ln.strip() in set(elig_lines)
+        ] or tracked_lines
+
+        inclusion_blob = " ".join(inclusion).lower() if inclusion else ""
+        exclusion_blob = " ".join(exclusion).lower() if exclusion else ""
+        elig_blob = f"{inclusion_blob} {exclusion_blob}".strip().lower() or eligibility_text.lower()
+
+        structured_filters: dict[str, Any] = {}
+        structured_criteria: list[StructuredCriterion] = []
+        extraction_warnings: list[str] = []
+        missing_domains: list[str] = []
+
+        # ── 3A. Age Eligibility (explicit only; never defaults to 18) ────────
+        min_age_hits, max_age_hits = _extract_age_candidates(eligibility_text)
+        distinct_min_ages = sorted({v for v, _ in min_age_hits})
+        distinct_max_ages = sorted({v for v, _ in max_age_hits})
+        age_conflict = None
+        if len(distinct_min_ages) > 1 or len(distinct_max_ages) > 1:
+            age_conflict = (
+                f"Conflicting age bounds detected (min: {distinct_min_ages or 'none'}, max: {distinct_max_ages or 'none'})."
+            )
+        elif distinct_min_ages and distinct_max_ages and distinct_min_ages[0] > distinct_max_ages[0]:
+            age_conflict = f"Invalid conflicting age range: min_age {distinct_min_ages[0]} > max_age {distinct_max_ages[0]}."
+
+        min_age = distinct_min_ages[0] if len(distinct_min_ages) == 1 and not age_conflict else None
+        max_age = distinct_max_ages[0] if len(distinct_max_ages) == 1 and not age_conflict else None
+
+        if age_conflict:
+            pg, snip = self._find_evidence_location(elig_page_lines, r"\b(?:age|aged|years?)\b")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-AGE",
+                    description="Ambiguous or conflicting age requirement extracted from protocol",
+                    criterion_type="CONFLICT",
+                    clinical_parameter="age",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    unit="years",
+                    source_section="Inclusion/Exclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None,
+                    validation_status="AMBIGUOUS",
+                    review_status="AMBIGUOUS",
+                    conflict_details=age_conflict,
+                )
+            )
+            extraction_warnings.append(age_conflict)
+        elif min_age is not None or max_age is not None:
+            if min_age is not None:
+                structured_filters["min_age"] = min_age
+            if max_age is not None:
+                structured_filters["max_age"] = max_age
+            snip_src = (min_age_hits[0][1] if min_age_hits else max_age_hits[0][1])
+            snip_first_line = snip_src.splitlines()[0].strip()[:30] if snip_src else ""
+            pg, line_snip = self._find_evidence_location(
+                elig_page_lines,
+                re.escape(snip_first_line) if snip_first_line else r"\bage\b",
+                fallback_pattern=r"\b(?:age|years\s+of\s+age|adults)\b",
+            )
+            desc_parts = []
+            if min_age is not None:
+                desc_parts.append(f">= {min_age}")
+            if max_age is not None:
+                desc_parts.append(f"<= {max_age}")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-AGE",
+                    description=f"Age {' and '.join(desc_parts)} years",
+                    criterion_type="INCLUSION",
+                    clinical_parameter="age",
+                    comparator=">=" if min_age is not None else "<=",
+                    threshold=min_age if min_age is not None else max_age,
+                    unit="years",
+                    source_section="Inclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip or snip_src,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=0.95,
+                    confidence_calibrated=False,
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                )
+            )
+        else:
+            missing_domains.append("age")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-AGE",
+                    description="Age eligibility threshold not specified in uploaded protocol",
+                    criterion_type="MISSING",
+                    clinical_parameter="age",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    unit="years",
+                    source_section=None,
+                    source_type="UNKNOWN",
+                    source_page=None,
+                    source_text=None,
+                    extraction_method="unknown",
+                    extraction_confidence=None,
+                    validation_status="UNEXTRACTED",
+                    review_status="UNEXTRACTED",
+                )
+            )
+
+        # ── 3B. ECOG Performance Status (never defaults to 1) ────────────────
+        ecog_hits = _extract_ecog_candidates(eligibility_text)
+        distinct_ecog = sorted({val for val, _, _ in ecog_hits})
+        if len(distinct_ecog) > 1:
+            ecog_conflict = f"Conflicting ECOG performance bounds detected: {', '.join(str(x) for x in distinct_ecog)}."
+            pg, _ = self._find_evidence_location(elig_page_lines, r"\becog|performance\s+status|karnofsky\b")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-ECOG",
+                    description="Ambiguous ECOG threshold requires investigator review",
+                    criterion_type="CONFLICT",
+                    clinical_parameter="ecog_score",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    source_section="Inclusion/Exclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=ecog_hits[0][2],
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None,
+                    validation_status="AMBIGUOUS",
+                    review_status="AMBIGUOUS",
+                    conflict_details=ecog_conflict,
+                )
+            )
+            extraction_warnings.append(ecog_conflict)
+        elif len(distinct_ecog) == 1:
+            max_ecog_val = distinct_ecog[0]
+            ecog_method = ecog_hits[0][1]
+            snip = ecog_hits[0][2]
+            snip_first_line = snip.splitlines()[0].strip()[:30] if snip else ""
+            pg, line_snip = self._find_evidence_location(
+                elig_page_lines,
+                re.escape(snip_first_line) if snip_first_line else r"\becog\b",
+                fallback_pattern=r"\b(?:ecog|performance\s+status|karnofsky)\b",
+            )
+            is_proxy = ecog_method == "karnofsky_proxy"
+            structured_filters["max_ecog"] = max_ecog_val
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-ECOG",
+                    description=(
+                        f"ECOG Performance Status <= {max_ecog_val}"
+                        + (" (proxy derived from Karnofsky score — review required)" if is_proxy else "")
+                    ),
+                    criterion_type="INCLUSION",
+                    clinical_parameter="ecog_score",
+                    comparator="<=",
+                    threshold=max_ecog_val,
+                    source_section="Inclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip or snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None if is_proxy else 0.95,
+                    confidence_calibrated=False,
+                    validation_status="UNVALIDATED" if is_proxy else "VALIDATED",
+                    review_status="NEEDS_REVIEW" if is_proxy else "VERIFIED",
+                )
+            )
+        else:
+            missing_domains.append("ecog_score")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-ECOG",
+                    description="ECOG performance status threshold not specified in uploaded protocol",
+                    criterion_type="MISSING",
+                    clinical_parameter="ecog_score",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    source_type="UNKNOWN",
+                    extraction_method="unknown",
+                    extraction_confidence=None,
+                    validation_status="UNEXTRACTED",
+                    review_status="UNEXTRACTED",
+                )
+            )
+
+        # ── 3C. Renal Function / eGFR (never defaults to 60.0) ───────────────
+        egfr_hits = _extract_egfr_candidates(eligibility_text)
+        distinct_egfr = sorted({val for val, _, _ in egfr_hits})
+        if len(distinct_egfr) > 1:
+            egfr_conflict = (
+                f"Conflicting renal eGFR/CrCl cutoffs detected: {', '.join(str(v) for v in distinct_egfr)} mL/min."
+            )
+            pg, _ = self._find_evidence_location(elig_page_lines, r"\b(?:e?gfr|creatinine\s+clearance|clcr|crcl)\b")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="Conflicting renal clearance (eGFR) thresholds detected",
+                    criterion_type="CONFLICT",
+                    clinical_parameter="egfr_ml_min",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    unit="mL/min/1.73m2",
+                    source_section="Inclusion/Exclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=egfr_hits[0][2],
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None,
+                    validation_status="AMBIGUOUS",
+                    review_status="AMBIGUOUS",
+                    conflict_details=egfr_conflict,
+                )
+            )
+            extraction_warnings.append(egfr_conflict)
+        elif len(distinct_egfr) == 1:
+            min_egfr_val = min(200.0, max(10.0, distinct_egfr[0]))
+            comp_kind = egfr_hits[0][1]
+            snip = egfr_hits[0][2]
+            snip_first_line = snip.splitlines()[0].strip()[:30] if snip else ""
+            pg, line_snip = self._find_evidence_location(
+                elig_page_lines,
+                re.escape(snip_first_line) if snip_first_line else r"\b(?:e?gfr|crcl)\b",
+                fallback_pattern=r"\b(?:e?gfr|creatinine\s+clearance|clcr|crcl)\b",
+            )
+            is_excl_derived = comp_kind == "excl_<"
+            structured_filters["min_egfr"] = min_egfr_val
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description=f"Renal clearance eGFR >= {int(min_egfr_val)} mL/min",
+                    criterion_type="INCLUSION",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=min_egfr_val,
+                    unit="mL/min/1.73m2",
+                    source_section="Exclusion Criteria" if is_excl_derived else "Inclusion Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip or snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None if is_excl_derived else 0.95,
+                    confidence_calibrated=False,
+                    validation_status="UNVALIDATED" if is_excl_derived else "VALIDATED",
+                    review_status="NEEDS_REVIEW" if is_excl_derived else "VERIFIED",
+                )
+            )
+        else:
+            missing_domains.append("egfr_ml_min")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="Renal clearance (eGFR) threshold not specified in uploaded protocol",
+                    criterion_type="MISSING",
+                    clinical_parameter="egfr_ml_min",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    unit="mL/min/1.73m2",
+                    source_type="UNKNOWN",
+                    extraction_method="unknown",
+                    extraction_confidence=None,
+                    validation_status="UNEXTRACTED",
+                    review_status="UNEXTRACTED",
+                )
+            )
+
+        # ── 3D. CNS Metastases (never invents CNS exclusion when unmentioned) ─
+        cns_clauses = [
+            ln for ln in (inclusion + exclusion if (inclusion or exclusion) else eligibility_text.splitlines())
+            if re.search(r"\b(?:cns|brain\s+metastas(?:is|es)?|brain\s+mets?|central\s+nervous|leptomeningeal)\b", ln, re.IGNORECASE)
+        ]
+        if cns_clauses:
+            cns_blob = " ".join(cns_clauses).lower()
+            blanket_cns = any(
+                tok in cns_blob
+                for tok in ("regardless of", "any known brain", "known or suspected", "history of brain metastases")
+            )
+            stable_allowed = any(
+                tok in cns_blob
+                for tok in ("stable treated", "treated and stable", "radiographically stable", "treated brain metastases permitted", "stable lesions permitted", "treated permitted")
+            )
+            active_excluded = any(
+                tok in cns_blob
+                for tok in ("untreated", "active", "symptomatic", "uncontrolled", "excluded", "leptomeningeal")
+            )
+            pg, line_snip = self._find_evidence_location(elig_page_lines, r"\b(?:cns|brain|central\s+nervous|leptomeningeal)\b")
+
+            if blanket_cns and stable_allowed:
+                cns_conflict = "Conflicting CNS rules: one clause excludes any known brain metastases while another permits stable treated lesions."
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id="CRIT-CNS",
+                        description="Conflicting CNS metastasis rules require human review",
+                        criterion_type="CONFLICT",
+                        clinical_parameter="has_active_brain_mets",
+                        comparator="UNSPECIFIED",
+                        threshold=None,
+                        is_hard_rule=True,
+                        source_section="Inclusion/Exclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=line_snip or cns_clauses[0][:240],
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=None,
+                        validation_status="AMBIGUOUS",
+                        review_status="AMBIGUOUS",
+                        conflict_details=cns_conflict,
+                    )
+                )
+                extraction_warnings.append(cns_conflict)
+            else:
+                allow_stable = bool(stable_allowed) or (active_excluded and not blanket_cns)
+                structured_filters["exclude_active_brain_mets"] = True
+                structured_filters["allow_stable_brain_mets"] = allow_stable
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id="CRIT-CNS",
+                        description=(
+                            "No active or stable CNS metastases permitted"
+                            if not allow_stable
+                            else "Untreated/active CNS metastases excluded (stable treated permitted)"
+                        ),
+                        criterion_type="EXCLUSION",
+                        clinical_parameter="has_active_brain_mets",
+                        comparator="!=",
+                        threshold=True,
+                        is_hard_rule=True,
+                        source_section="Exclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=line_snip or cns_clauses[0][:240],
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=0.95,
+                        confidence_calibrated=False,
+                        validation_status="VALIDATED",
+                        review_status="VERIFIED",
+                    )
+                )
+        else:
+            missing_domains.append("cns_status")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-CNS",
+                    description="CNS metastasis eligibility criteria not specified in uploaded protocol",
+                    criterion_type="MISSING",
+                    clinical_parameter="has_active_brain_mets",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    is_hard_rule=True,
+                    source_type="UNKNOWN",
+                    extraction_method="unknown",
+                    extraction_confidence=None,
+                    validation_status="UNEXTRACTED",
+                    review_status="UNEXTRACTED",
+                )
+            )
+
+        # ── 3E. Cancer Stage & Indication (explicit tokens only; no default NSCLC stage list) ─
+        explicit_stages: list[str] = []
+        stage_map = [
+            (r"\bstage\s+i\s*\(iss\)", "Stage I (ISS)"),
+            (r"\bstage\s+ii\s*\(iss\)", "Stage II (ISS)"),
+            (r"\bstage\s+iii\s*\(iss\)", "Stage III (ISS)"),
+            (r"\bstage\s+iiia\b", "Stage IIIA"),
+            (r"\bstage\s+iiib\b", "Stage IIIB"),
+            (r"\bstage\s+iiic\b", "Stage IIIC"),
+            (r"\bstage\s+iv\s*\(oligometastatic\)", "Stage IV (Oligometastatic)"),
+            (r"\bstage\s+iv\s*\(polymetastatic\)", "Stage IV (Polymetastatic)"),
+            (r"\bstage\s+iv\b", "Stage IV"),
+            (r"\bstage\s+ii\b", "Stage II"),
+            (r"\bstage\s+i\b", "Stage I"),
+        ]
+        stage_search_text = f"{title} {eligibility_text}"
+        for pat, label in stage_map:
+            if re.search(pat, stage_search_text, re.IGNORECASE):
+                if label == "Stage IV":
+                    for sub in ("Stage IV (Oligometastatic)", "Stage IV (Polymetastatic)"):
+                        if sub not in explicit_stages:
+                            explicit_stages.append(sub)
+                elif label not in explicit_stages:
+                    explicit_stages.append(label)
+
+        inferred_metastatic_stage = False
+        if not explicit_stages and re.search(r"\bmetastatic\b", stage_search_text, re.IGNORECASE):
+            explicit_stages = ["Stage IV (Oligometastatic)", "Stage IV (Polymetastatic)"]
+            inferred_metastatic_stage = True
+
+        if explicit_stages:
+            structured_filters["allowed_stages"] = explicit_stages
+            pg, line_snip = self._find_evidence_location(
+                tracked_lines, r"\b(?:stage\s+[iv]+[abc]*|metastatic)\b"
+            )
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-STAGE",
+                    description=f"Eligible cancer stages: {', '.join(explicit_stages)}",
+                    criterion_type="INCLUSION",
+                    clinical_parameter="cancer_stage",
+                    comparator="IN",
+                    threshold=explicit_stages,
+                    source_section="Eligibility / Title",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None if inferred_metastatic_stage else 0.95,
+                    confidence_calibrated=False,
+                    validation_status="UNVALIDATED" if inferred_metastatic_stage else "VALIDATED",
+                    review_status="NEEDS_REVIEW" if inferred_metastatic_stage else "VERIFIED",
+                )
+            )
+        else:
+            missing_domains.append("cancer_stage")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-STAGE",
+                    description="Cancer stage eligibility not specified in uploaded protocol",
+                    criterion_type="MISSING",
+                    clinical_parameter="cancer_stage",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    source_type="UNKNOWN",
+                    extraction_method="unknown",
+                    extraction_confidence=None,
+                    validation_status="UNEXTRACTED",
+                    review_status="UNEXTRACTED",
+                )
+            )
+
+        # ── 3F. Autoimmune Exclusion (explicit only) ─────────────────────────
+        autoimmune_clauses = [
+            ln for ln in (inclusion + exclusion if (inclusion or exclusion) else eligibility_text.splitlines())
+            if re.search(r"\bautoimmune\b", ln, re.IGNORECASE)
+        ]
+        if autoimmune_clauses:
+            auto_blob = " ".join(autoimmune_clauses).lower()
+            pg, line_snip = self._find_evidence_location(elig_page_lines, r"\bautoimmune\b")
+            permits_auto = "permitted" in auto_blob or "allowed" in auto_blob or "not excluded" in auto_blob
+            excludes_auto = any(tok in auto_blob for tok in ("active autoimmune", "history of", "immunosuppressive", "excluded")) or any(
+                "autoimmune" in ex.lower() for ex in exclusion
+            )
+            if permits_auto and excludes_auto:
+                auto_conflict = "Conflicting autoimmune disease rules found in eligibility text."
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id="CRIT-AUTOIMMUNE",
+                        description="Conflicting autoimmune eligibility requirement",
+                        criterion_type="CONFLICT",
+                        clinical_parameter="has_active_autoimmune",
+                        comparator="UNSPECIFIED",
+                        threshold=None,
+                        is_hard_rule=True,
+                        source_section="Inclusion/Exclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=line_snip or autoimmune_clauses[0][:240],
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=None,
+                        validation_status="AMBIGUOUS",
+                        review_status="AMBIGUOUS",
+                        conflict_details=auto_conflict,
+                    )
+                )
+                extraction_warnings.append(auto_conflict)
+            else:
+                excl_flag = not permits_auto
+                structured_filters["exclude_active_autoimmune"] = excl_flag
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id="CRIT-AUTOIMMUNE",
+                        description="Active autoimmune disease excluded" if excl_flag else "Autoimmune disease permitted per protocol",
+                        criterion_type="EXCLUSION",
+                        clinical_parameter="has_active_autoimmune",
+                        comparator="!=" if excl_flag else "==",
+                        threshold=True if excl_flag else None,
+                        is_hard_rule=excl_flag,
+                        source_section="Exclusion Criteria" if excl_flag else "Inclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=line_snip or autoimmune_clauses[0][:240],
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=0.95,
+                        confidence_calibrated=False,
+                        validation_status="VALIDATED",
+                        review_status="VERIFIED",
+                    )
+                )
+        else:
+            missing_domains.append("autoimmune_status")
+
+        # ── 3G. Prior Systemic Therapy Lines (explicit only) ─────────────────
+        prior_min_hits = [int(m.group(1)) for m in re.finditer(r"(?:>=|≥|at\s+least)\s*(\d{1,2})\s*prior\s+(?:lines?|regimens?)", eligibility_text, re.IGNORECASE)]
+        prior_max_hits = [int(m.group(1)) for m in re.finditer(r"(?:<=|≤|no\s+more\s+than|at\s+most|up\s+to)\s*(\d{1,2})\s*prior\s+(?:lines?|regimens?)", eligibility_text, re.IGNORECASE)]
+        mentions_naive = bool(
+            re.search(r"\b(?:treatment[-\s]na[iï]ve|previously\s+untreated|first[-\s]line|no\s+prior\s+systemic\s+therapy)\b", f"{title} {eligibility_text}", re.IGNORECASE)
         )
-        exclusion = self._extract_criteria_bullets(
-            sections.get("exclusion", []), "exclusion"
+        excludes_prior_tx = any(
+            re.search(r"\bprior\s+systemic\s+(?:therapy|chemotherapy|treatment)\b", ex, re.IGNORECASE)
+            and not re.search(r"(?:permitted|allowed|unless|>=|at\s+least)", ex, re.IGNORECASE)
+            for ex in exclusion
         )
 
-        eligibility_text = " ".join(
-            sections.get("inclusion", []) + sections.get("exclusion", [])
-        ) or full_text[:12000]
-        extracted_egfr = _extract_egfr(eligibility_text)
-        min_egfr = min(150.0, max(10.0, extracted_egfr)) if extracted_egfr is not None else 60.0
-        extracted_ecog = _extract_ecog(eligibility_text)
-        max_ecog = min(4, max(0, extracted_ecog)) if extracted_ecog is not None else 1
-        raw_min_age, raw_max_age = _extract_age_range(eligibility_text)
-        min_age = min(95, max(18, raw_min_age if raw_min_age is not None else 18))
-        max_age = min(120, raw_max_age) if raw_max_age is not None and raw_max_age >= min_age else None
+        if (mentions_naive or excludes_prior_tx) and prior_min_hits and any(v > 0 for v in prior_min_hits):
+            prior_conflict = f"Conflicting prior-treatment rules: both treatment-naive and >= {prior_min_hits[0]} prior lines stated."
+            pg, line_snip = self._find_evidence_location(elig_page_lines, r"prior\s+(?:lines?|systemic|untreated|na[iï]ve)")
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-PRIOR",
+                    description="Conflicting prior systemic therapy requirements",
+                    criterion_type="CONFLICT",
+                    clinical_parameter="prior_lines",
+                    comparator="UNSPECIFIED",
+                    threshold=None,
+                    source_section="Eligibility Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None,
+                    validation_status="AMBIGUOUS",
+                    review_status="AMBIGUOUS",
+                    conflict_details=prior_conflict,
+                )
+            )
+            extraction_warnings.append(prior_conflict)
+        elif prior_min_hits or prior_max_hits or mentions_naive or excludes_prior_tx:
+            if prior_min_hits:
+                structured_filters["min_prior_lines"] = min(10, max(0, prior_min_hits[0]))
+            if prior_max_hits:
+                structured_filters["max_prior_lines"] = min(10, max(0, prior_max_hits[0]))
+            elif mentions_naive or excludes_prior_tx:
+                structured_filters["max_prior_lines"] = 0
+                if "min_prior_lines" not in structured_filters:
+                    structured_filters["min_prior_lines"] = 0
+            pg, line_snip = self._find_evidence_location(
+                tracked_lines, r"(?:prior\s+(?:lines?|regimens?|systemic)|untreated|treatment[-\s]na[iï]ve)"
+            )
+            derived_phrase = not (prior_min_hits or prior_max_hits)
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id="CRIT-PRIOR",
+                    description=(
+                        f"Prior therapy lines: {structured_filters.get('min_prior_lines', 0)} - {structured_filters['max_prior_lines']}"
+                        if "max_prior_lines" in structured_filters
+                        else f"Prior therapy lines >= {structured_filters['min_prior_lines']}"
+                    ),
+                    criterion_type="INCLUSION",
+                    clinical_parameter="prior_lines",
+                    comparator=">=" if "min_prior_lines" in structured_filters and "max_prior_lines" not in structured_filters else "<=",
+                    threshold=structured_filters.get("max_prior_lines", structured_filters.get("min_prior_lines")),
+                    source_section="Eligibility Criteria",
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=line_snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=None if derived_phrase else 0.95,
+                    confidence_calibrated=False,
+                    validation_status="UNVALIDATED" if derived_phrase else "VALIDATED",
+                    review_status="NEEDS_REVIEW" if derived_phrase else "VERIFIED",
+                )
+            )
+        else:
+            missing_domains.append("prior_lines")
 
-        if not inclusion:
-            inclusion = [
-                f"Histologically confirmed {indication} requiring systemic therapy",
-                f"Age >= {min_age} years at time of informed consent",
-                f"ECOG performance status 0 or {max_ecog}",
-                f"Adequate renal function: eGFR >= {int(min_egfr)} mL/min/1.73m²",
-                "Measurable disease per RECIST v1.1",
-            ]
-        if not exclusion:
-            exclusion = [
-                "Active, uncontrolled CNS metastases",
-                "Active autoimmune disease requiring systemic immunosuppressive therapy",
-                "Prior systemic therapy for advanced/metastatic disease (unless protocol-specified)",
-            ]
-
-        inclusion_blob = " ".join(inclusion).lower()
-        exclusion_blob = " ".join(exclusion).lower()
-        elig_blob = f"{inclusion_blob} {exclusion_blob}".lower()
-
-        has_cns_clause = ("cns" in exclusion_blob or "brain" in exclusion_blob)
-        blanket_cns_exclusion = (
-            has_cns_clause
-            and ("regardless of" in exclusion_blob or "any known brain" in exclusion_blob or "known or suspected" in exclusion_blob)
-            and not any(tok in exclusion_blob for tok in ["untreated", "active", "symptomatic", "uncontrolled"])
+        # ── 3H. Hematologic & Hepatic Labs (explicit only) ───────────────────
+        anc_val, _, _, _ = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"\banc\s*(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1000.0, 100.0, 100000.0),
+             (r"neutrophil[^;\n]*?(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1000.0, 100.0, 100000.0)],
         )
+        if anc_val is not None:
+            structured_filters["min_anc"] = anc_val
+        plt_val, _, _, _ = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"platelets?\s*(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1.0, 10.0, 5000.0)],
+        )
+        if plt_val is None:
+            # Handle 100,000/uL format -> 100 x10^3/uL
+            m_plt = re.search(r"platelets?\s*(?:[≥>]=?|at\s+least)\s*(\d{2,3}),?000\b", eligibility_text, re.IGNORECASE)
+            if m_plt:
+                structured_filters["min_platelets"] = float(m_plt.group(1))
+        else:
+            structured_filters["min_platelets"] = plt_val
+        hb_val, _, _, _ = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"(?:hemoglobin|hgb|hb)\s*(?:[≥>]=?|at\s+least)\s*(\d+(?:\.\d+)?)\s*g/dl", 1.0, 5.0, 25.0)],
+        )
+        if hb_val is not None:
+            structured_filters["min_hemoglobin"] = hb_val
+        bili_val, _, _, _ = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"(?:total\s+)?bilirubin\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*(?:x\s*uln|mg/dl)?", 1.0, 0.2, 10.0)],
+        )
+        if bili_val is not None:
+            structured_filters["max_total_bilirubin"] = bili_val
+        alt_mult_val, _, _, _ = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"\b(?:alt|ast/alt|ast\s+and\s+alt)\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*x\s*uln", 1.0, 0.5, 20.0)],
+        )
+        if alt_mult_val is not None:
+            structured_filters["max_alt_multiplier"] = alt_mult_val
 
+        # ── 3I. Indication, Disease Target & Biomarkers (never confuse eGFR kidney with EGFR mutation) ─
         is_tnbc = "tnbc" in indication.lower() or "triple-negative" in indication.lower()
         is_myeloma = "myeloma" in indication.lower()
         is_nsclc = "nsclc" in indication.lower() or "non-small cell" in indication.lower()
 
-        allowed_stages = (
-            ["Stage I (ISS)", "Stage II (ISS)", "Stage III (ISS)"]
-            if is_myeloma
-            else ["Stage IIIB", "Stage IIIC", "Stage IV (Oligometastatic)", "Stage IV (Polymetastatic)"]
-        )
-
-        prior_lines_match = re.search(r"(?:>=|≥|at least)\s*(\d+)\s*prior\s+lines", elig_blob)
-        min_prior_lines = int(prior_lines_match.group(1)) if prior_lines_match else (3 if is_myeloma else 0)
-        max_prior_lines = 10 if is_myeloma else 1
-
-        structured_filters: dict = {
-            "min_age": min_age,
-            "max_ecog": max_ecog,
-            "min_egfr": min_egfr,
-            "allowed_stages": allowed_stages,
-            "min_prior_lines": min_prior_lines,
-            "max_prior_lines": max_prior_lines,
-            "exclude_active_brain_mets": True,
-            "allow_stable_brain_mets": not blanket_cns_exclusion,
-            "exclude_active_autoimmune": not is_myeloma,
-        }
-        if max_age:
-            structured_filters["max_age"] = max_age
-
         if is_nsclc:
             structured_filters["target_cancer_types"] = ["NSCLC"]
-            if "egfr" in exclusion_blob or "wild-type" in elig_blob:
+            if re.search(
+                r"\b(?:egfr\s+(?:sensitizing\s+)?mutation|activating\s+egfr|egfr\s+exon\s*19|egfr\s+wild[-\s]?type)\b",
+                eligibility_text,
+                re.IGNORECASE,
+            ):
                 structured_filters["target_biomarker_egfr_negative"] = True
         elif is_tnbc:
-            structured_filters["target_cancer_types"] = ["Breast Cancer", "TNBC", "Triple Negative"]
-            if "her2" in elig_blob or "triple" in elig_blob:
+            structured_filters["target_cancer_types"] = ["Breast Cancer", "TNBC", "Triple Negative", "Triple-Negative"]
+            if re.search(r"(?:\b(?:her2[-\s]*(?:negative|wild)|triple[-\s]?negative)\b|er[-,\s]*pr[-,\s]*her2[-])", elig_blob, re.IGNORECASE):
                 structured_filters["target_biomarker_her2_negative"] = True
                 structured_filters["target_biomarker_hormone_receptor_negative"] = True
         elif is_myeloma:
             structured_filters["target_cancer_types"] = ["Multiple Myeloma"]
-            if "bcma" in elig_blob:
+            if re.search(r"\bbcma\b", elig_blob, re.IGNORECASE):
                 structured_filters["target_biomarker_bcma_positive"] = True
+        elif indication != "Unspecified":
+            structured_filters["target_cancer_types"] = [indication]
+        else:
+            missing_domains.append("indication_or_biomarker")
 
-        pdl1_match = re.search(r"pd-?l1\s*(?:tps|cps)?\s*[≥>=]+\s*(\d{1,3})\s*%?", elig_blob)
+        pdl1_match = re.search(r"pd-?l1\s*(?:tps|cps)?\s*[≥>=]+\s*(\d{1,3})\s*%?", elig_blob, re.IGNORECASE)
         if pdl1_match:
             pdl1_val = float(pdl1_match.group(1))
             if 0.0 <= pdl1_val <= 100.0:
                 structured_filters["min_pdl1_tps"] = pdl1_val
 
-        structured_criteria: list[StructuredCriterion] = [
-            StructuredCriterion(
-                criterion_id="CRIT-AGE",
-                description=f"Age >= {min_age}" + (f" and <= {max_age}" if max_age else "") + " years",
-                criterion_type="INCLUSION",
-                clinical_parameter="age",
-                comparator=">=",
-                threshold=min_age,
-                unit="years",
-                extraction_confidence=0.9 if raw_min_age is not None else 0.55,
-                validation_status="VALIDATED" if raw_min_age is not None else "HEURISTIC",
-            ),
-            StructuredCriterion(
-                criterion_id="CRIT-ECOG",
-                description=f"ECOG Performance Status <= {max_ecog}",
-                criterion_type="INCLUSION",
-                clinical_parameter="ecog_score",
-                comparator="<=",
-                threshold=max_ecog,
-                extraction_confidence=0.92 if extracted_ecog is not None else 0.55,
-                validation_status="VALIDATED" if extracted_ecog is not None else "HEURISTIC",
-            ),
-            StructuredCriterion(
-                criterion_id="CRIT-EGFR",
-                description=f"Renal clearance eGFR >= {int(min_egfr)} mL/min",
-                criterion_type="INCLUSION",
-                clinical_parameter="egfr_ml_min",
-                comparator=">=",
-                threshold=min_egfr,
-                unit="mL/min/1.73m2",
-                extraction_confidence=0.95 if extracted_egfr is not None else 0.55,
-                validation_status="VALIDATED" if extracted_egfr is not None else "HEURISTIC",
-            ),
-            StructuredCriterion(
-                criterion_id="CRIT-CNS",
-                description=(
-                    "No active or stable CNS metastases"
-                    if blanket_cns_exclusion
-                    else "Untreated/active CNS metastases excluded (stable treated permitted)"
-                ),
-                criterion_type="EXCLUSION",
-                clinical_parameter="has_active_brain_mets",
-                comparator="!=",
-                threshold=True,
-                is_hard_rule=True,
-                extraction_confidence=0.9 if has_cns_clause else 0.6,
-                validation_status="VALIDATED" if has_cns_clause else "HEURISTIC",
-            ),
-        ]
+        if not inclusion:
+            missing_domains.append("inclusion_criteria")
+        if not exclusion:
+            missing_domains.append("exclusion_criteria")
 
         # ── 4. Schedule of Assessments extraction & optional Gemini semantic assist ─
         extraction_status = "extracted"
         extraction_notes = None
-        ai_notes: Optional[str] = None
         if table_visits and len(table_visits) >= 3:
             visits = table_visits
             extraction_notes = f"Extracted {len(visits)} visits from structured SoA tables."
@@ -486,78 +1159,163 @@ class ProtocolPDFParser:
             visits = self._extract_visits(soa_lines, full_text)
             if len(visits) < 3 and len(full_text.strip()) >= 120:
                 ai_data = self._try_gemini_semantic_extract(full_text, filename)
-                if ai_data and len(ai_data.get("visits") or []) >= 3:
-                    visits = ai_data["visits"]
-                    if ai_data.get("title"):
+                if ai_data:
+                    used_ai_visits = len(ai_data.get("visits") or []) > len(visits)
+                    if used_ai_visits:
+                        visits = ai_data["visits"]
+                    if ai_data.get("title") and title.startswith("Uploaded Protocol"):
                         title = str(ai_data["title"])[:240]
-                    if ai_data.get("phase"):
+                    if ai_data.get("phase") and phase == "Unspecified":
                         phase = str(ai_data["phase"])[:40]
-                    if ai_data.get("indication"):
+                    if ai_data.get("indication") and indication == "Unspecified":
                         indication = str(ai_data["indication"])[:160]
-                    if ai_data.get("inclusion_criteria"):
+                    if ai_data.get("inclusion_criteria") and not inclusion:
                         inclusion = ai_data["inclusion_criteria"]
-                    if ai_data.get("exclusion_criteria"):
+                        missing_domains = [d for d in missing_domains if d != "inclusion_criteria"]
+                    if ai_data.get("exclusion_criteria") and not exclusion:
                         exclusion = ai_data["exclusion_criteria"]
-                    if ai_data.get("min_egfr") is not None:
-                        structured_filters["min_egfr"] = ai_data["min_egfr"]
-                    if ai_data.get("max_ecog") is not None:
-                        structured_filters["max_ecog"] = ai_data["max_ecog"]
-                    if ai_data.get("min_age") is not None:
-                        structured_filters["min_age"] = ai_data["min_age"]
-                    if ai_data.get("max_age") is not None:
-                        structured_filters["max_age"] = ai_data["max_age"]
-                    if ai_data.get("allow_stable_brain_mets") is not None:
-                        structured_filters["allow_stable_brain_mets"] = ai_data["allow_stable_brain_mets"]
+                        missing_domains = [d for d in missing_domains if d != "exclusion_criteria"]
 
-                    # Keep displayable StructuredCriterion records synchronized with Gemini updates
-                    updated_min_age = structured_filters.get("min_age", min_age)
-                    updated_max_age = structured_filters.get("max_age", max_age)
-                    updated_max_ecog = structured_filters.get("max_ecog", max_ecog)
-                    updated_min_egfr = structured_filters.get("min_egfr", min_egfr)
-                    updated_allow_stable = structured_filters.get("allow_stable_brain_mets", not blanket_cns_exclusion)
-                    for crit in structured_criteria:
-                        if crit.criterion_id == "CRIT-AGE" and (ai_data.get("min_age") is not None or ai_data.get("max_age") is not None):
-                            crit.threshold = updated_min_age
-                            crit.description = f"Age >= {updated_min_age}" + (f" and <= {updated_max_age}" if updated_max_age else "") + " years"
-                            crit.extraction_confidence = 0.85
-                            crit.validation_status = "AI_EXTRACTED"
-                        elif crit.criterion_id == "CRIT-ECOG" and ai_data.get("max_ecog") is not None:
-                            crit.threshold = updated_max_ecog
-                            crit.description = f"ECOG Performance Status <= {updated_max_ecog}"
-                            crit.extraction_confidence = 0.85
-                            crit.validation_status = "AI_EXTRACTED"
-                        elif crit.criterion_id == "CRIT-EGFR" and ai_data.get("min_egfr") is not None:
-                            crit.threshold = updated_min_egfr
-                            crit.description = f"Renal clearance eGFR >= {int(updated_min_egfr)} mL/min"
-                            crit.extraction_confidence = 0.85
-                            crit.validation_status = "AI_EXTRACTED"
-                        elif crit.criterion_id == "CRIT-CNS" and ai_data.get("allow_stable_brain_mets") is not None:
-                            crit.description = (
-                                "Untreated/active CNS metastases excluded (stable treated permitted)"
-                                if updated_allow_stable
-                                else "No active or stable CNS metastases"
+                    def _apply_ai_criterion(
+                        crit_id: str,
+                        filter_key: str,
+                        ai_val: Any,
+                        existing_val: Any,
+                        desc_fn,
+                        param_name: str,
+                        comparator: str,
+                        unit: Optional[str] = None,
+                        is_hard: bool = False,
+                        ctype: str = "INCLUSION",
+                    ):
+                        if ai_val is None:
+                            return
+                        target_crit = next((c for c in structured_criteria if c.criterion_id == crit_id), None)
+                        if target_crit and target_crit.validation_status == "AMBIGUOUS":
+                            return
+                        if existing_val is not None and existing_val == ai_val:
+                            return
+                        if existing_val is not None and existing_val != ai_val:
+                            conflict_msg = (
+                                f"Conflict between regex ({existing_val}) and Gemini AI ({ai_val}) for {crit_id}; human review required."
                             )
-                            crit.extraction_confidence = 0.85
-                            crit.validation_status = "AI_EXTRACTED"
+                            structured_filters.pop(filter_key, None)
+                            if target_crit:
+                                target_crit.criterion_type = "CONFLICT"
+                                target_crit.threshold = None
+                                target_crit.validation_status = "AMBIGUOUS"
+                                target_crit.review_status = "AMBIGUOUS"
+                                target_crit.conflict_details = conflict_msg
+                                target_crit.extraction_confidence = None
+                            extraction_warnings.append(conflict_msg)
+                            return
 
-                    extraction_status = "gemini_structured"
-                    ai_notes = (
-                        f"Semantic extraction via Gemini ({ai_data.get('_used_model', 'gemini')}) parsed "
-                        f"{len(visits)} visits and eligibility criteria from non-tabular protocol text."
+                        structured_filters[filter_key] = ai_val
+                        if target_crit:
+                            target_crit.criterion_type = ctype
+                            target_crit.threshold = ai_val
+                            target_crit.comparator = comparator
+                            target_crit.description = desc_fn(ai_val)
+                            target_crit.source_type = "AI_EXTRACTED"
+                            target_crit.extraction_method = "gemini_ai"
+                            target_crit.extraction_confidence = None
+                            target_crit.confidence_calibrated = False
+                            target_crit.validation_status = "AI_EXTRACTED"
+                            target_crit.review_status = "NEEDS_REVIEW"
+                        else:
+                            structured_criteria.append(
+                                StructuredCriterion(
+                                    criterion_id=crit_id,
+                                    description=desc_fn(ai_val),
+                                    criterion_type=ctype,
+                                    clinical_parameter=param_name,
+                                    comparator=comparator,
+                                    threshold=ai_val,
+                                    unit=unit,
+                                    is_hard_rule=is_hard,
+                                    source_type="AI_EXTRACTED",
+                                    extraction_method="gemini_ai",
+                                    extraction_confidence=None,
+                                    confidence_calibrated=False,
+                                    validation_status="AI_EXTRACTED",
+                                    review_status="NEEDS_REVIEW",
+                                )
+                            )
+
+                    _apply_ai_criterion(
+                        "CRIT-EGFR", "min_egfr", ai_data.get("min_egfr"), structured_filters.get("min_egfr"),
+                        lambda v: f"Renal clearance eGFR >= {int(v)} mL/min (AI-extracted)", "egfr_ml_min", ">=", "mL/min/1.73m2"
                     )
-                    extraction_notes = ai_notes
+                    _apply_ai_criterion(
+                        "CRIT-ECOG", "max_ecog", ai_data.get("max_ecog"), structured_filters.get("max_ecog"),
+                        lambda v: f"ECOG Performance Status <= {v} (AI-extracted)", "ecog_score", "<="
+                    )
+                    _apply_ai_criterion(
+                        "CRIT-AGE", "min_age", ai_data.get("min_age"), structured_filters.get("min_age"),
+                        lambda v: f"Age >= {v} years (AI-extracted)", "age", ">=", "years"
+                    )
+                    if ai_data.get("max_age") is not None and structured_filters.get("max_age") is None:
+                        structured_filters["max_age"] = ai_data["max_age"]
+                    _apply_ai_criterion(
+                        "CRIT-CNS", "allow_stable_brain_mets", ai_data.get("allow_stable_brain_mets"), structured_filters.get("allow_stable_brain_mets"),
+                        lambda v: (
+                            "Untreated/active CNS metastases excluded (stable treated permitted; AI-extracted)"
+                            if v
+                            else "No active or stable CNS metastases (AI-extracted)"
+                        ),
+                        "has_active_brain_mets", "!=", is_hard=True, ctype="EXCLUSION"
+                    )
 
-            if len(visits) < 3:
-                visits = self._get_fallback_visits()
-                extraction_status = "heuristic_fallback"
-                extraction_notes = (
-                    "Document yielded sparse SoA tables or visits (< 3 detected). "
-                    "Calibrated oncology baseline schedule applied alongside extracted criteria."
+                    if used_ai_visits or any(c.source_type == "AI_EXTRACTED" for c in structured_criteria):
+                        extraction_status = "gemini_structured"
+                        extraction_notes = (
+                            f"Semantic extraction via Gemini ({ai_data.get('_used_model', 'gemini')}) parsed "
+                            f"{len(visits)} visits from unstructured protocol text. AI-extracted criteria require human review before authoritative screening."
+                        )
+
+            if len(visits) < 3 and extraction_status != "gemini_structured":
+                has_any_clinical_content = bool(
+                    inclusion or exclusion or structured_filters or len(visits) > 0
                 )
+                if not has_any_clinical_content:
+                    extraction_status = "extraction_failed"
+                    extraction_notes = (
+                        "No eligibility rules or Schedule of Assessments visits could be reliably extracted from this PDF. "
+                        "No synthetic fallback rules were inserted; manual entry or OCR is required."
+                    )
+                else:
+                    extraction_status = "partial_extraction"
+                    extraction_notes = (
+                        f"Extracted partial protocol data ({len(visits)} SoA visits detected; no fallback visits or missing criteria were fabricated). "
+                        "Human review is required before using these criteria for screening."
+                    )
 
-        # ── 5. Compute burden ────────────────────────────────────────────────
-        study_duration = min(156, max(4, self._estimate_duration(full_text, visits)))
-        burden = burden_engine.calculate_protocol_burden(visits, study_duration)
+        # Roll up explicit review flags and warnings without masking uncertainty
+        has_conflicting = any(
+            c.review_status == "AMBIGUOUS" or bool(c.conflict_details) for c in structured_criteria
+        )
+        has_unverified = (
+            has_conflicting
+            or len(missing_domains) > 0
+            or extraction_status in {"gemini_structured", "partial_extraction", "ocr_required", "extraction_failed"}
+            or any(
+                c.review_status in {"NEEDS_REVIEW", "UNEXTRACTED", "AMBIGUOUS"}
+                or c.source_type in {"AI_EXTRACTED", "UNKNOWN"}
+                for c in structured_criteria
+            )
+        )
+        if has_unverified:
+            lead_warn = (
+                "Some eligibility criteria could not be reliably extracted. "
+                "Human review is required before using these criteria for screening."
+            )
+            if lead_warn not in extraction_warnings:
+                extraction_warnings.insert(0, lead_warn)
+
+        # ── 5. Compute honest burden (0.0 when no visits extracted) ───────────
+        study_duration = self._estimate_duration(full_text, visits)
+        burden_duration = min(156, max(4, study_duration)) if study_duration is not None else 52
+        burden = burden_engine.calculate_protocol_burden(visits, burden_duration)
 
         # ── 6. Derive collision-resistant protocol_id ────────────────────────
         slug = re.sub(r"[^A-Z0-9]", "", filename.upper())[:8]
@@ -570,14 +1328,18 @@ class ProtocolPDFParser:
             title=title,
             phase=phase,
             indication=indication,
-            study_duration_weeks=study_duration,
-            target_enrollment=self._extract_enrollment(full_text),
+            study_duration_weeks=min(156, max(4, study_duration)) if study_duration is not None else None,
+            target_enrollment=target_enrollment,
             visits=visits,
             eligibility=ProtocolEligibilityCriteria(
                 inclusion_criteria=inclusion,
                 exclusion_criteria=exclusion,
                 structured_filters=structured_filters,
                 criteria=structured_criteria,
+                extraction_warnings=extraction_warnings,
+                has_unverified_criteria=has_unverified,
+                has_conflicting_criteria=has_conflicting,
+                missing_required_domains=missing_domains,
             ),
             burden=burden,
             source_filename=filename,
@@ -619,14 +1381,13 @@ class ProtocolPDFParser:
     def _extract_criteria_bullets(self, lines: list[str], kind: str) -> list[str]:
         criteria = []
         buffer = ""
-        for line in lines[:60]:  # Limit scope
+        for line in lines[:80]:
             stripped = line.strip()
             if not stripped:
                 if buffer:
                     criteria.append(buffer.strip())
                     buffer = ""
                 continue
-            # Bullet detection: numbered, lettered, or dash/bullet
             if re.match(r"^(\d+[\.\)]\s+|[a-z][\.\)]\s+|[-•–▪]\s+)", stripped):
                 if buffer:
                     criteria.append(buffer.strip())
@@ -637,26 +1398,23 @@ class ProtocolPDFParser:
         if buffer:
             criteria.append(buffer.strip())
 
-        # Filter out header lines and very short fragments
-        criteria = [c for c in criteria if len(c) > 20 and not any(
+        criteria = [c for c in criteria if len(c) > 12 and not any(
             h in c.lower() for h in INCLUSION_HEADERS + EXCLUSION_HEADERS
         )]
-        return criteria[:10]  # Cap at 10 per section
+        return criteria[:15]
 
     # ── Visit / SoA Extraction ────────────────────────────────────────────────
 
     def _extract_visits(self, soa_lines: list[str], full_text: str) -> list[ProtocolVisit]:
         visits: list[ProtocolVisit] = []
         visit_counter = 1
-        week_counter = -2  # Start at screening
+        week_counter = -2
 
-        # Try SoA section first if it has lines; fall back to scanning full text
         candidate_lines = soa_lines if len(soa_lines) >= 3 else full_text.splitlines()
 
         for idx, line in enumerate(candidate_lines):
             norm = _normalize(line)
 
-            # Skip lines that are clearly criteria bullets
             if re.match(r"^\s*(\d+[\.\)]|[-•*])", line) and any(kw in norm for kw in ["prior", "therapy", "eligible", "consent", "disease", "metastases", "autoimmune"]):
                 continue
 
@@ -666,7 +1424,6 @@ class ProtocolPDFParser:
             if not is_visit_line:
                 continue
 
-            # Extract week number from line
             week_match = re.search(r"week\s*[-–]?\s*(\d+)", norm)
             cycle_match = re.search(r"c(\d+)\s*d(\d+)", norm)
             visit_num_match = re.search(r"visit\s*[-–]?\s*(\d+)", norm)
@@ -681,16 +1438,13 @@ class ProtocolPDFParser:
             else:
                 week_counter += 3
 
-            # Check if this line itself contains procedure definitions (e.g. "C1D1: Vitals, Labs, IV Infusion")
             line_procs = _detect_procedures_in_line(line)
             if line_procs:
                 proc_keys = line_procs
             else:
-                # Look at next 3 lines
                 next_context = " ".join(candidate_lines[idx:idx + 4])
                 proc_keys = _detect_procedures_in_line(next_context)
 
-            # Always include vitals
             if "vitals" not in proc_keys:
                 proc_keys.insert(0, "vitals")
 
@@ -700,7 +1454,6 @@ class ProtocolPDFParser:
                 if k in STANDARD_PROCEDURE_CATALOG
             ]
 
-            # Clean visit name: strip trailing colons, procedures or bullets
             clean_name = re.split(r"[:;–—]\s*(?:vital|safety|ecg|ct|mri|iv|pro|recist)", line, flags=re.IGNORECASE)[0].strip()
             visit_name = clean_name[:65] or f"Visit {visit_counter}"
 
@@ -712,20 +1465,19 @@ class ProtocolPDFParser:
             ))
             visit_counter += 1
 
-            if visit_counter > 20:  # Cap at 20 visits
+            if visit_counter > 20:
                 break
 
         return visits
 
-    # ── Metadata Extractors ───────────────────────────────────────────────────
+    # ── Metadata Extractors (never substitute fake clinical defaults) ─────────
 
     def _extract_title(self, lines: list[str], filename: str) -> str:
-        # Try first 30 lines for a capitalized multi-word title
         for line in lines[:30]:
             stripped = line.strip()
-            if len(stripped) > 40 and re.search(r"[Pp]hase|[Ss]tudy|[Tt]rial|[Rr]andomized", stripped):
+            if len(stripped) > 25 and re.search(r"[Pp]hase|[Ss]tudy|[Tt]rial|[Rr]andomized|[Oo]pen-[Ll]abel", stripped):
                 return stripped[:200]
-        return f"Clinical Trial Protocol — {filename}"
+        return f"Uploaded Protocol — {filename}"
 
     def _extract_phase(self, text: str) -> str:
         m = re.search(r"[Pp]hase\s+(I{1,3}V?|1|2|3|4|I\/II|II\/III)", text)
@@ -733,10 +1485,9 @@ class ProtocolPDFParser:
             raw = m.group(1)
             map_ = {"1": "I", "2": "II", "3": "III", "4": "IV"}
             return f"Phase {map_.get(raw, raw)}"
-        return "Phase II/III"
+        return "Unspecified"
 
     def _extract_indication(self, text: str) -> str:
-        # Look for common oncology indications
         indications = [
             (r"non.small.cell lung", "Non-Small Cell Lung Cancer (NSCLC)"),
             (r"nsclc", "Non-Small Cell Lung Cancer (NSCLC)"),
@@ -755,32 +1506,32 @@ class ProtocolPDFParser:
             (r"glioblastoma|gbm", "Glioblastoma Multiforme (GBM)"),
             (r"melanoma", "Melanoma"),
         ]
-        text_lower = text[:5000].lower()
+        text_lower = text[:8000].lower()
         for pattern, label in indications:
             if re.search(pattern, text_lower):
                 return label
-        return "Oncology — Advanced Solid Tumors"
+        return "Unspecified"
 
     def _extract_nct(self, text: str) -> Optional[str]:
         m = re.search(r"NCT\d{8}", text)
         return m.group(0) if m else None
 
-    def _extract_enrollment(self, text: str) -> int:
+    def _extract_enrollment(self, text: str) -> Optional[int]:
         patterns = [
             r"(\d{2,4})\s+(?:patients|subjects|participants)",
             r"target.*?(\d{2,4})\s+(?:enrolled|randomized)",
             r"sample\s+size.*?(\d{2,4})",
-            r"n\s*=\s*(\d{2,4})",
+            r"\bn\s*=\s*(\d{2,4})\b",
         ]
         for pat in patterns:
             m = re.search(pat, text, re.IGNORECASE)
             if m:
                 val = int(m.group(1))
-                if 20 <= val <= 5000:
+                if 1 <= val <= 50000:
                     return val
-        return 200
+        return None
 
-    def _estimate_duration(self, text: str, visits: list[ProtocolVisit]) -> int:
+    def _estimate_duration(self, text: str, visits: list[ProtocolVisit]) -> Optional[int]:
         if visits:
             max_week = max((v.week_number for v in visits), default=0)
             if max_week > 4:
@@ -791,88 +1542,59 @@ class ProtocolPDFParser:
         m = re.search(r"(\d+)\s+months?\s+(?:of\s+)?(?:study|treatment)", text, re.IGNORECASE)
         if m:
             return int(m.group(1)) * 4
-        return 52
+        return None
 
-    # ── Fallback Visit List ───────────────────────────────────────────────────
+    # ── Honest Unextracted / OCR-Required Outcome ────────────────────────────
 
-    def _get_fallback_visits(self) -> list[ProtocolVisit]:
-        """Minimal clinically valid visit set for sparse-extraction fallback."""
-        def proc(*keys):
-            return [
-                AssessmentProcedure(**STANDARD_PROCEDURE_CATALOG[k])
-                for k in keys if k in STANDARD_PROCEDURE_CATALOG
-            ]
-
-        return [
-            ProtocolVisit(visit_id="V-01", week_number=-2,
-                          visit_name="Screening & Baseline",
-                          procedures=proc("vitals", "ecg", "safety_labs", "ct_scan", "pro_survey")),
-            ProtocolVisit(visit_id="V-02", week_number=0,
-                          visit_name="Cycle 1 Day 1 — Treatment Initiation",
-                          procedures=proc("vitals", "safety_labs", "iv_infusion", "pk_serial")),
-            ProtocolVisit(visit_id="V-03", week_number=3,
-                          visit_name="Cycle 2 Day 1 — Maintenance",
-                          procedures=proc("vitals", "safety_labs", "iv_infusion")),
-            ProtocolVisit(visit_id="V-04", week_number=6,
-                          visit_name="Cycle 3 Day 1 — Restaging",
-                          procedures=proc("vitals", "safety_labs", "iv_infusion", "ct_scan", "pro_survey")),
-            ProtocolVisit(visit_id="V-05", week_number=12,
-                          visit_name="Cycle 5 Day 1 — Restaging + PK",
-                          procedures=proc("vitals", "safety_labs", "iv_infusion", "ct_scan", "pk_serial")),
-            ProtocolVisit(visit_id="V-06", week_number=24,
-                          visit_name="Cycle 9 Day 1 — Restaging",
-                          procedures=proc("vitals", "safety_labs", "iv_infusion", "ct_scan", "pro_survey")),
-            ProtocolVisit(visit_id="V-07", week_number=52,
-                          visit_name="End of Treatment (EOT) Evaluation",
-                          procedures=proc("vitals", "safety_labs", "ct_scan", "ecg", "pro_survey")),
-        ]
-
-    # ── Full Fallback Protocol ────────────────────────────────────────────────
-
-    def _fallback_protocol(self, filename: str, reason: str = "") -> ClinicalTrialProtocol:
-        visits = self._get_fallback_visits()
-        burden = burden_engine.calculate_protocol_burden(visits, 52)
+    def _unextracted_protocol(
+        self,
+        filename: str,
+        status: str = "extraction_failed",
+        page_count: int = 0,
+        reason: str = "",
+    ) -> ClinicalTrialProtocol:
+        burden = burden_engine.calculate_protocol_burden([], 52)
+        warn = (
+            reason
+            or "Eligibility criteria and schedule of assessments could not be extracted from this PDF. Human review or OCR is required."
+        )
+        slug = re.sub(r"[^A-Z0-9]", "", filename.upper())[:8]
+        content_hash = hashlib.sha256(f"{filename}:{status}:{reason}".encode("utf-8")).hexdigest()[:4].upper()
         return ClinicalTrialProtocol(
-            protocol_id=f"PS-EXT-UPLOAD-{datetime.now().strftime('%Y%m%d')}",
-            title=f"Extracted Protocol — {filename}",
-            phase="Phase II/III",
-            indication="Oncology — Advanced Solid Tumors",
-            study_duration_weeks=52,
-            target_enrollment=200,
-            visits=visits,
+            protocol_id=f"PS-EXT-{slug or 'PDF'}-{datetime.now().strftime('%Y%m%d')}-{content_hash}",
+            title=f"Uploaded Protocol — {filename}",
+            phase="Unspecified",
+            indication="Unspecified",
+            study_duration_weeks=None,
+            target_enrollment=None,
+            visits=[],
             eligibility=ProtocolEligibilityCriteria(
-                inclusion_criteria=[
-                    "Histologically confirmed advanced solid tumor",
-                    "Age >= 18 years",
-                    "ECOG performance status 0 or 1",
-                    "Adequate organ function per protocol-defined thresholds",
-                    "Measurable disease per RECIST v1.1",
+                inclusion_criteria=[],
+                exclusion_criteria=[],
+                structured_filters={},
+                criteria=[],
+                extraction_warnings=[warn],
+                has_unverified_criteria=True,
+                has_conflicting_criteria=False,
+                missing_required_domains=[
+                    "age",
+                    "ecog_score",
+                    "egfr_ml_min",
+                    "cancer_stage",
+                    "cns_status",
+                    "inclusion_criteria",
+                    "exclusion_criteria",
                 ],
-                exclusion_criteria=[
-                    "Active, uncontrolled CNS metastases",
-                    "Prior systemic therapy for advanced disease",
-                    "Active autoimmune disease requiring immunosuppression",
-                ],
-                structured_filters={
-                    "min_age": 18,
-                    "max_ecog": 1,
-                    "min_egfr": 60.0,
-                    "min_prior_lines": 0,
-                    "max_prior_lines": 1,
-                    "allowed_stages": [
-                        "Stage IIIB", "Stage IIIC", "Stage IV (Oligometastatic)", "Stage IV (Polymetastatic)"
-                    ],
-                    "exclude_active_brain_mets": True,
-                    "allow_stable_brain_mets": True,
-                    "exclude_active_autoimmune": True,
-                },
             ),
             burden=burden,
             source_filename=filename,
-            extracted_page_count=0,
-            extraction_status="heuristic_fallback",
-            extraction_notes=f"Document yielded sparse text or non-tabular structures ({reason or 'standard parsing'}). Calibrated oncology defaults loaded.",
+            extracted_page_count=page_count,
+            extraction_status=status,
+            extraction_notes=warn,
         )
+
+    def _fallback_protocol(self, filename: str, reason: str = "") -> ClinicalTrialProtocol:
+        return self._unextracted_protocol(filename, status="extraction_failed", page_count=0, reason=reason)
 
     # ── Optional Semantic Extraction via Gemini API ──────────────────────────
 
@@ -905,20 +1627,22 @@ class ProtocolPDFParser:
         allowed_keys = list(STANDARD_PROCEDURE_CATALOG.keys())
         prompt = (
             "Extract ONLY explicitly stated protocol facts from this clinical trial excerpt. "
-            "Do NOT invent or assume visits or criteria that are not stated.\n"
+            "Do NOT invent, assume, or default any numeric threshold, minimum age (such as 18), "
+            "eGFR cutoff (such as 60), ECOG cutoff (such as 1), inclusion/exclusion criterion, or visit "
+            "that is not explicitly written in the text. Return null or an empty array whenever omitted.\n"
             f"Filename: {filename}\n"
             f"Allowed procedure_keys ONLY from: {json.dumps(allowed_keys)}\n\n"
             "Return a single strict JSON object with keys:\n"
             '  "title": string or null,\n'
             '  "phase": string or null,\n'
             '  "indication": string or null,\n'
-            '  "inclusion_criteria": array of short strings (up to 8),\n'
-            '  "exclusion_criteria": array of short strings (up to 8),\n'
-            '  "min_age": integer (18-95) or null,\n'
-            '  "max_age": integer (18-120) or null,\n'
-            '  "min_egfr": number (10-150) or null,\n'
-            '  "max_ecog": integer (0-4) or null,\n'
-            '  "allow_stable_brain_mets": boolean or null,\n'
+            '  "inclusion_criteria": array of verbatim/short strings (up to 8, empty if omitted),\n'
+            '  "exclusion_criteria": array of verbatim/short strings (up to 8, empty if omitted),\n'
+            '  "min_age": integer (0-120) or null (return null if not explicitly stated),\n'
+            '  "max_age": integer (0-120) or null (return null if not explicitly stated),\n'
+            '  "min_egfr": number (10-150) or null (return null if not explicitly stated),\n'
+            '  "max_ecog": integer (0-4) or null (return null if not explicitly stated),\n'
+            '  "allow_stable_brain_mets": boolean or null (return null if not explicitly stated),\n'
             '  "visits": array of up to 16 objects {"visit_name": string, "week_number": integer (-4 to 104), "procedure_keys": array of strings from allowed procedure_keys}\n\n'
             f"PROTOCOL EXCERPT:\n{excerpt}"
         )
@@ -931,7 +1655,7 @@ class ProtocolPDFParser:
                 primary_model=primary_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    temperature=0.1,
+                    temperature=0.0,
                     max_output_tokens=2048,
                     response_mime_type="application/json",
                 ),
@@ -961,8 +1685,6 @@ class ProtocolPDFParser:
                     k = str(pk).strip()
                     if k in STANDARD_PROCEDURE_CATALOG and not any(p.name == STANDARD_PROCEDURE_CATALOG[k]["name"] for p in procs):
                         procs.append(AssessmentProcedure(**STANDARD_PROCEDURE_CATALOG[k]))
-                if not procs:
-                    procs = [AssessmentProcedure(**STANDARD_PROCEDURE_CATALOG["vitals"])]
                 parsed_visits.append(
                     ProtocolVisit(
                         visit_id=f"V-{idx:02d}",
@@ -971,9 +1693,6 @@ class ProtocolPDFParser:
                         procedures=procs,
                     )
                 )
-
-            if len(parsed_visits) < 3:
-                return None
 
             def _bound_float(val: Any, lo: float, hi: float) -> Optional[float]:
                 try:
@@ -993,18 +1712,31 @@ class ProtocolPDFParser:
                 except (TypeError, ValueError):
                     return None
 
+            min_age = _bound_int(payload.get("min_age"), 0, 120)
+            max_age = _bound_int(payload.get("max_age"), 0, 120)
+            min_egfr = _bound_float(payload.get("min_egfr"), 10.0, 150.0)
+            max_ecog = _bound_int(payload.get("max_ecog"), 0, 4)
+            allow_cns = payload.get("allow_stable_brain_mets") if isinstance(payload.get("allow_stable_brain_mets"), bool) else None
+            inc_list = [str(x).strip() for x in (payload.get("inclusion_criteria") or []) if str(x).strip()][:8]
+            exc_list = [str(x).strip() for x in (payload.get("exclusion_criteria") or []) if str(x).strip()][:8]
+
+            if not parsed_visits and not any(
+                v is not None for v in (min_age, max_age, min_egfr, max_ecog, allow_cns)
+            ) and not inc_list and not exc_list:
+                return None
+
             return {
                 "_used_model": used_model,
                 "title": str(payload.get("title")).strip() if payload.get("title") else None,
                 "phase": str(payload.get("phase")).strip() if payload.get("phase") else None,
                 "indication": str(payload.get("indication")).strip() if payload.get("indication") else None,
-                "inclusion_criteria": [str(x).strip() for x in (payload.get("inclusion_criteria") or []) if str(x).strip()][:8],
-                "exclusion_criteria": [str(x).strip() for x in (payload.get("exclusion_criteria") or []) if str(x).strip()][:8],
-                "min_age": _bound_int(payload.get("min_age"), 18, 95),
-                "max_age": _bound_int(payload.get("max_age"), 18, 120),
-                "min_egfr": _bound_float(payload.get("min_egfr"), 10.0, 150.0),
-                "max_ecog": _bound_int(payload.get("max_ecog"), 0, 4),
-                "allow_stable_brain_mets": payload.get("allow_stable_brain_mets") if isinstance(payload.get("allow_stable_brain_mets"), bool) else None,
+                "inclusion_criteria": inc_list,
+                "exclusion_criteria": exc_list,
+                "min_age": min_age,
+                "max_age": max_age,
+                "min_egfr": min_egfr,
+                "max_ecog": max_ecog,
+                "allow_stable_brain_mets": allow_cns,
                 "visits": parsed_visits,
             }
         except GeminiProviderError as exc:

@@ -58,29 +58,29 @@ class PatientCohortRecord(BaseModel):
 
 
 class CohortFilterCriteria(BaseModel):
-    """Filter criteria passed to simulate real-time patient eligibility."""
-    min_age: int = Field(default=18, ge=0, le=120)
-    max_age: int = Field(default=80, ge=0, le=120)
+    """Filter criteria passed to simulate real-time patient eligibility. Nullable fields stay unset when unspecified."""
+    min_age: Optional[int] = Field(default=None, ge=0, le=120)
+    max_age: Optional[int] = Field(default=None, ge=0, le=120)
     target_cancer_types: Optional[list[str]] = Field(default=None, description="Optional target cancer type substrings/labels")
-    allowed_stages: list[str] = Field(default_factory=lambda: ["Stage IIIB", "Stage IV"])
-    max_ecog: int = Field(default=1, ge=0, le=4)
-    min_anc: float = Field(default=1500.0, ge=0.0)
-    min_platelets: float = Field(default=100.0, ge=0.0)
-    min_hemoglobin: float = Field(default=9.0, ge=0.0)
-    min_egfr: float = Field(default=50.0, ge=0.0, le=200.0)
-    max_total_bilirubin: float = Field(default=1.5, ge=0.0)
-    max_alt_multiplier: float = Field(default=2.5, ge=0.0)  # Multiple of Upper Limit of Normal (ULN)
+    allowed_stages: Optional[list[str]] = Field(default=None)
+    max_ecog: Optional[int] = Field(default=None, ge=0, le=4)
+    min_anc: Optional[float] = Field(default=None, ge=0.0)
+    min_platelets: Optional[float] = Field(default=None, ge=0.0)
+    min_hemoglobin: Optional[float] = Field(default=None, ge=0.0)
+    min_egfr: Optional[float] = Field(default=None, ge=0.0, le=200.0)
+    max_total_bilirubin: Optional[float] = Field(default=None, ge=0.0)
+    max_alt_multiplier: Optional[float] = Field(default=None, ge=0.0)  # Multiple of Upper Limit of Normal (ULN)
     max_alt_u_l: Optional[float] = Field(default=None, ge=0.0)  # Explicit ALT threshold in U/L if specified by protocol
     alt_uln_reference: float = Field(default=56.0, gt=0.0)  # Documented adult clinical reference standard ULN (U/L)
-    min_prior_lines: int = Field(default=0, ge=0, le=10)
-    max_prior_lines: int = Field(default=2, ge=0, le=10)
-    exclude_active_brain_mets: bool = True
-    allow_stable_brain_mets: bool = True
-    exclude_active_autoimmune: bool = True
-    target_biomarker_egfr_negative: bool = False
-    target_biomarker_her2_negative: bool = False
-    target_biomarker_hormone_receptor_negative: bool = False
-    target_biomarker_bcma_positive: bool = False
+    min_prior_lines: Optional[int] = Field(default=None, ge=0, le=10)
+    max_prior_lines: Optional[int] = Field(default=None, ge=0, le=10)
+    exclude_active_brain_mets: Optional[bool] = Field(default=None)
+    allow_stable_brain_mets: Optional[bool] = Field(default=None)
+    exclude_active_autoimmune: Optional[bool] = Field(default=None)
+    target_biomarker_egfr_negative: Optional[bool] = Field(default=None)
+    target_biomarker_her2_negative: Optional[bool] = Field(default=None)
+    target_biomarker_hormone_receptor_negative: Optional[bool] = Field(default=None)
+    target_biomarker_bcma_positive: Optional[bool] = Field(default=None)
     min_pdl1_tps: Optional[float] = Field(default=None, ge=0.0, le=100.0)
 
     @field_validator(
@@ -100,9 +100,13 @@ class CohortFilterCriteria(BaseModel):
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "CohortFilterCriteria":
-        if self.min_age > self.max_age:
+        if self.min_age is not None and self.max_age is not None and self.min_age > self.max_age:
             raise ValueError(f"min_age ({self.min_age}) cannot exceed max_age ({self.max_age}).")
-        if self.min_prior_lines > self.max_prior_lines:
+        if (
+            self.min_prior_lines is not None
+            and self.max_prior_lines is not None
+            and self.min_prior_lines > self.max_prior_lines
+        ):
             raise ValueError(
                 f"min_prior_lines ({self.min_prior_lines}) cannot exceed max_prior_lines ({self.max_prior_lines})."
             )

@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.security import get_current_user, require_role, AuthenticatedUser, enforce_rate_limit
-from app.api.routes_protocol import SAMPLE_PROTOCOL_MAP
-from app.models.protocol import ClinicalTrialProtocol
+from app.api.routes_protocol import SAMPLE_PROTOCOL_MAP, normalize_uploaded_protocol_record
+from app.models.protocol import ClinicalTrialProtocol, StructuredCriterion
 from app.db.duckdb_client import db_client
 from app.engine.eligibility import (
     PROVENANCE_INVESTIGATOR_VERIFIED,
@@ -108,11 +108,17 @@ class CriterionCheck(BaseModel):
     category: str
     status: str = "PASS"  # "PASS" | "FAIL" | "UNKNOWN" | "NEEDS_INVESTIGATOR_REVIEW"
     passed: bool = True   # Boolean indicator for backward compatibility
+    evaluation_state: str = "ELIGIBLE"  # "ELIGIBLE" | "INELIGIBLE" | "NEEDS_REVIEW" | "INSUFFICIENT_INFORMATION"
     patient_value: str
     required_threshold: str
     impact_note: str
     is_hard_rule: bool = False
     is_mandatory: bool = True
+    source_type: str = "UNKNOWN"
+    source_page: Optional[int] = None
+    source_text: Optional[str] = None
+    review_status: str = "NEEDS_REVIEW"
+    conflict_details: Optional[str] = None
 
 
 class TrialMatchResult(BaseModel):
@@ -122,11 +128,16 @@ class TrialMatchResult(BaseModel):
     phase: str
     match_status: str  # 'INVESTIGATOR_VERIFIED_ELIGIBLE' | 'PRELIMINARY_MATCH' | 'REQUIRES_REVIEW' | 'NOT_ELIGIBLE'
     match_status_label: str
+    evaluation_state: str = "NEEDS_REVIEW"  # 'ELIGIBLE' | 'INELIGIBLE' | 'NEEDS_REVIEW' | 'INSUFFICIENT_INFORMATION'
     eligibility_classification: str  # 'INVESTIGATOR_VERIFIED' | 'PRELIMINARY_UNVERIFIED' | 'SYNTHETIC_DEMO_PRELIMINARY' | 'REQUIRES_INVESTIGATOR_REVIEW' | 'NOT_ELIGIBLE'
+    protocol_source_type: str = "UPLOADED_PROTOCOL"  # 'SYNTHETIC_DEMO' | 'UPLOADED_PROTOCOL'
     is_investigator_verified: bool = False
-    match_score_pct: float
+    match_score_pct: Optional[float] = None
     passed_criteria_count: int
     total_criteria_count: int
+    has_unverified_protocol_criteria: bool = False
+    has_conflicting_protocol_criteria: bool = False
+    protocol_review_warnings: list[str] = Field(default_factory=list)
     criteria_breakdown: list[CriterionCheck]
     recruitment_acceleration_opportunity: Optional[str] = None
     patient_burden_summary: dict[str, Any]
@@ -177,68 +188,234 @@ class StoredScreeningSummary(BaseModel):
     matches: list[TrialMatchResult]
 
 
+def _match_eval_to_structured_criterion(
+    criterion_name: str,
+    criteria_list: list[StructuredCriterion],
+) -> Optional[StructuredCriterion]:
+    label = criterion_name.lower()
+    param_hints: tuple[str, ...] = ()
+    if "age" in label:
+        param_hints = ("age",)
+    elif "cancer stage" in label:
+        param_hints = ("cancer_stage",)
+    elif "target cancer" in label:
+        param_hints = ("cancer_type",)
+    elif "ecog" in label:
+        param_hints = ("ecog_score",)
+    elif "renal clearance" in label or "egfr" in label and "mutation" not in label:
+        param_hints = ("egfr_ml_min",)
+    elif "anc" in label:
+        param_hints = ("anc_cells_ul",)
+    elif "platelets" in label:
+        param_hints = ("platelets_k_ul",)
+    elif "hemoglobin" in label:
+        param_hints = ("hemoglobin_g_dl",)
+    elif "bilirubin" in label:
+        param_hints = ("total_bilirubin_mg_dl",)
+    elif "alt" in label:
+        param_hints = ("alt_u_l",)
+    elif "prior systemic" in label:
+        param_hints = ("prior_lines",)
+    elif "cns" in label or "brain" in label:
+        param_hints = ("has_active_brain_mets",)
+    elif "autoimmune" in label:
+        param_hints = ("has_active_autoimmune",)
+    elif "egfr sensitizing" in label:
+        param_hints = ("biomarker_egfr_positive",)
+    elif "her2" in label:
+        param_hints = ("biomarker_her2_positive",)
+    elif "hormone" in label:
+        param_hints = ("biomarker_hr_positive",)
+    elif "bcma" in label:
+        param_hints = ("biomarker_bcma_positive",)
+    elif "pd-l1" in label:
+        param_hints = ("pdl1_tps_pct",)
+
+    for crit in criteria_list:
+        if crit.clinical_parameter in param_hints:
+            return crit
+    return None
+
+
+def _map_check_eval_state(status: str) -> str:
+    if status == "PASS":
+        return "ELIGIBLE"
+    if status == "FAIL":
+        return "INELIGIBLE"
+    if status == "UNKNOWN":
+        return "INSUFFICIENT_INFORMATION"
+    return "NEEDS_REVIEW"
+
+
 def evaluate_patient_against_protocol(
     patient: PatientScreeningInput,
     proto: ClinicalTrialProtocol,
     provenance: str = PROVENANCE_PATIENT_REPORTED,
 ) -> TrialMatchResult:
     """
-    Evaluates individual patient clinical phenotype across comprehensive protocol
-    inclusion/exclusion and biomarker criteria using provenance-aware 4-state logic:
-    - NOT_ELIGIBLE (confirmed failure / hard exclusion)
-    - REQUIRES_REVIEW (missing / unknown / borderline criteria)
-    - PRELIMINARY_MATCH (all criteria pass on unverified patient-reported/demo data)
-    - INVESTIGATOR_VERIFIED_ELIGIBLE (all criteria pass AND verified by authorized investigator)
+    Evaluates individual patient clinical phenotype across protocol inclusion/exclusion
+    and biomarker criteria using provenance- and uncertainty-aware screening logic.
 
-    Enforces that numerical match scores NEVER override mandatory exclusions or missing data,
-    and unverified patient-reported data is NEVER labeled as verified eligibility.
+    Enforces:
+    - Never uses missing protocol criteria as invented defaults.
+    - Numerical match scores NEVER override mandatory failures, missing inputs, or unverified criteria.
+    - Unverified AI-extracted, partial, OCR-required, or conflicting protocol rules block ELIGIBLE status.
+    - Missing essential inputs/criteria surface explicit NEEDS_REVIEW / INSUFFICIENT_INFORMATION states and score=None.
     """
+    proto = normalize_uploaded_protocol_record(proto)
+    is_synthetic_proto = (
+        proto.extraction_status == "synthetic_demo"
+        or proto.protocol_id in SAMPLE_PROTOCOL_MAP
+    )
+    protocol_source_type = "SYNTHETIC_DEMO" if is_synthetic_proto else "UPLOADED_PROTOCOL"
+
     criteria = normalize_filter_criteria(proto.eligibility.structured_filters)
     evaluations, hard_exclusion_failures, borderline_egfr = evaluate_patient_against_criteria(patient, criteria)
+    proto_criteria = list(proto.eligibility.criteria or [])
 
-    checks = [
-        CriterionCheck(
-            criterion=ev.criterion,
-            category=ev.category,
-            status=ev.status,
-            passed=ev.passed,
-            patient_value=ev.patient_value,
-            required_threshold=ev.required_threshold,
-            impact_note=ev.impact_note,
-            is_hard_rule=ev.is_hard_rule,
-            is_mandatory=ev.is_mandatory,
+    checks: list[CriterionCheck] = []
+    matched_crit_ids: set[str] = set()
+    for ev in evaluations:
+        matched_crit = _match_eval_to_structured_criterion(ev.criterion, proto_criteria)
+        if matched_crit:
+            matched_crit_ids.add(matched_crit.criterion_id)
+            c_source_type = matched_crit.source_type
+            c_source_page = matched_crit.source_page
+            c_source_text = matched_crit.source_text
+            c_review_status = matched_crit.review_status
+            c_conflict = matched_crit.conflict_details
+        else:
+            c_source_type = "SYNTHETIC_DEMO" if is_synthetic_proto else "UNKNOWN"
+            c_source_page = None
+            c_source_text = None
+            c_review_status = "VERIFIED" if is_synthetic_proto else "NEEDS_REVIEW"
+            c_conflict = None
+
+        checks.append(
+            CriterionCheck(
+                criterion=ev.criterion,
+                category=ev.category,
+                status=ev.status,
+                passed=ev.passed,
+                evaluation_state=_map_check_eval_state(ev.status),
+                patient_value=ev.patient_value,
+                required_threshold=ev.required_threshold,
+                impact_note=ev.impact_note,
+                is_hard_rule=ev.is_hard_rule,
+                is_mandatory=ev.is_mandatory,
+                source_type=c_source_type,
+                source_page=c_source_page,
+                source_text=c_source_text,
+                review_status=c_review_status,
+                conflict_details=c_conflict,
+            )
         )
-        for ev in evaluations
-    ]
+
+    # Surface any conflicting / ambiguous / unextracted protocol criteria transparently in breakdown
+    for crit in proto_criteria:
+        if crit.criterion_id in matched_crit_ids:
+            continue
+        if crit.criterion_type == "CONFLICT" or crit.review_status in {"AMBIGUOUS", "UNEXTRACTED"}:
+            checks.append(
+                CriterionCheck(
+                    criterion=crit.description,
+                    category="Protocol Extraction Conflict",
+                    status="NEEDS_INVESTIGATOR_REVIEW",
+                    passed=False,
+                    evaluation_state="NEEDS_REVIEW",
+                    patient_value="Pending protocol resolution",
+                    required_threshold="Conflicting or ambiguous in protocol",
+                    impact_note=crit.conflict_details or "Ambiguous criterion extracted from protocol; investigator verification required.",
+                    is_hard_rule=True,
+                    is_mandatory=True,
+                    source_type=crit.source_type,
+                    source_page=crit.source_page,
+                    source_text=crit.source_text,
+                    review_status=crit.review_status,
+                    conflict_details=crit.conflict_details,
+                )
+            )
 
     passed_count = sum(1 for c in checks if c.status == "PASS")
     total_count = len(checks)
-    score_pct = round((passed_count / max(1, total_count)) * 100.0, 1)
 
     has_hard_exclusion_failure = len(hard_exclusion_failures) > 0
     has_mandatory_fail = any(c.status == "FAIL" and c.is_mandatory for c in checks)
+    has_patient_unknown = any(c.status == "UNKNOWN" for c in checks)
     has_unknown_or_review = any(c.status in {"UNKNOWN", "NEEDS_INVESTIGATOR_REVIEW"} for c in checks)
-    is_verified = provenance == PROVENANCE_INVESTIGATOR_VERIFIED
-    is_synthetic = provenance == PROVENANCE_SYNTHETIC_DEMO
 
-    # Deterministic provenance-aware status rules:
+    protocol_has_conflicts = proto.eligibility.has_conflicting_criteria or any(
+        c.review_status == "AMBIGUOUS" or c.criterion_type == "CONFLICT" or bool(c.conflict_details)
+        for c in proto_criteria
+    )
+    protocol_unextracted_or_ocr = proto.extraction_status in {"ocr_required", "extraction_failed"}
+    protocol_has_unverified_rules = (
+        not is_synthetic_proto
+        and not proto.eligibility.criteria_verified_at
+        and (
+            proto.extraction_status in {"partial_extraction", "gemini_structured", "heuristic_fallback"}
+            or any(
+                c.review_status in {"NEEDS_REVIEW", "UNEXTRACTED", "AMBIGUOUS"}
+                or c.source_type in {"AI_EXTRACTED", "UNKNOWN"}
+                for c in proto_criteria
+            )
+        )
+    )
+
+    review_warnings = list(proto.eligibility.extraction_warnings or [])
+    if protocol_unextracted_or_ocr and not review_warnings:
+        review_warnings.append("Protocol text/criteria could not be reliably extracted; OCR or manual review is required.")
+    if protocol_has_unverified_rules and not review_warnings:
+        review_warnings.append("Uploaded protocol contains unverified or AI-extracted criteria requiring investigator verification.")
+
+    is_verified = provenance == PROVENANCE_INVESTIGATOR_VERIFIED
+    is_synthetic_patient = provenance == PROVENANCE_SYNTHETIC_DEMO
+
+    # Deterministic, safety-first classification rules:
     # 1. Confirmed hard exclusion or mandatory inclusion failure: NOT_ELIGIBLE unconditionally
     if has_hard_exclusion_failure or has_mandatory_fail:
         match_status = "NOT_ELIGIBLE"
         match_status_label = "Not Eligible (Confirmed Criterion / Exclusion Not Met)"
         eligibility_classification = "NOT_ELIGIBLE"
-    # 2. Missing, unverified, or borderline criteria requiring review: REQUIRES_REVIEW
+        evaluation_state = "INELIGIBLE"
+        score_pct: Optional[float] = round((passed_count / max(1, total_count)) * 100.0, 1)
+    # 2. Failed/OCR/empty protocol criteria extraction -> INSUFFICIENT_INFORMATION
+    elif protocol_unextracted_or_ocr or len(evaluations) == 0:
+        match_status = "REQUIRES_REVIEW"
+        match_status_label = "Insufficient Protocol Information (OCR or Manual Entry Required)"
+        eligibility_classification = "REQUIRES_INVESTIGATOR_REVIEW"
+        evaluation_state = "INSUFFICIENT_INFORMATION"
+        score_pct = None
+    # 3. Conflicting/ambiguous protocol rules -> NEEDS_REVIEW
+    elif protocol_has_conflicts:
+        match_status = "REQUIRES_REVIEW"
+        match_status_label = "Requires Investigator Review (Conflicting Protocol Criteria)"
+        eligibility_classification = "REQUIRES_INVESTIGATOR_REVIEW"
+        evaluation_state = "NEEDS_REVIEW"
+        score_pct = None
+    # 4. Unverified AI-extracted / partial / legacy unprovenanced uploaded protocol -> NEEDS_REVIEW
+    elif protocol_has_unverified_rules:
+        match_status = "REQUIRES_REVIEW"
+        match_status_label = "Requires Investigator Review (Unverified Protocol Extraction)"
+        eligibility_classification = "REQUIRES_INVESTIGATOR_REVIEW"
+        evaluation_state = "NEEDS_REVIEW"
+        score_pct = None
+    # 5. Missing patient clinical inputs or borderline clinical parameters -> INSUFFICIENT_INFORMATION / NEEDS_REVIEW
     elif has_unknown_or_review or borderline_egfr:
         match_status = "REQUIRES_REVIEW"
         match_status_label = "Requires Investigator Review (Missing or Borderline Data)"
         eligibility_classification = "REQUIRES_INVESTIGATOR_REVIEW"
-    # 3. All mandatory criteria satisfied: classify strictly by provenance
-    elif passed_count == total_count:
+        evaluation_state = "INSUFFICIENT_INFORMATION" if (has_patient_unknown and not borderline_egfr) else "NEEDS_REVIEW"
+        score_pct = None
+    # 6. All applicable extracted/verified criteria satisfied cleanly: classify strictly by provenance
+    elif passed_count == total_count and total_count > 0:
+        score_pct = round((passed_count / total_count) * 100.0, 1)
+        evaluation_state = "ELIGIBLE"
         if is_verified:
             match_status = "INVESTIGATOR_VERIFIED_ELIGIBLE"
             match_status_label = "Investigator-Verified Eligible"
             eligibility_classification = "INVESTIGATOR_VERIFIED"
-        elif is_synthetic:
+        elif is_synthetic_patient:
             match_status = "PRELIMINARY_MATCH"
             match_status_label = "Preliminary Match (Synthetic Demo — Not Real Clinical Data)"
             eligibility_classification = "SYNTHETIC_DEMO_PRELIMINARY"
@@ -250,6 +427,8 @@ def evaluate_patient_against_protocol(
         match_status = "NOT_ELIGIBLE"
         match_status_label = "Not Eligible (Confirmed Criterion / Exclusion Not Met)"
         eligibility_classification = "NOT_ELIGIBLE"
+        evaluation_state = "INELIGIBLE"
+        score_pct = round((passed_count / max(1, total_count)) * 100.0, 1) if total_count > 0 else None
 
     opportunity = None
     if match_status == "REQUIRES_REVIEW" and borderline_egfr:
@@ -260,7 +439,7 @@ def evaluate_patient_against_protocol(
     elif (
         patient.has_stable_brain_mets is True
         and patient.has_active_brain_mets is False
-        and not criteria.allow_stable_brain_mets
+        and criteria.allow_stable_brain_mets is False
     ):
         opportunity = (
             "Candidate may qualify if trial adopts Amendment AMD-03 (FDA modernized stable CNS guidance). "
@@ -269,13 +448,13 @@ def evaluate_patient_against_protocol(
 
     burden = proto.burden
     burden_summary = {
-        "pbi_score": burden.composite_pbi_score if burden else 55.0,
-        "attrition_risk_tier": burden.attrition_risk_tier if burden else "Moderate",
+        "pbi_score": burden.composite_pbi_score if burden else None,
+        "attrition_risk_tier": burden.attrition_risk_tier if burden else "Unspecified",
         "total_study_visits": len(proto.visits),
         "study_duration_weeks": proto.study_duration_weeks,
-        "total_clinic_hours": burden.total_clinic_hours if burden else 72.0,
+        "total_clinic_hours": burden.total_clinic_hours if burden else None,
         "travel_distance_miles": patient.distance_to_center_miles,
-        "telehealth_eligible_visits": max(1, len(proto.visits) // 4),
+        "telehealth_eligible_visits": max(1, len(proto.visits) // 4) if proto.visits else 0,
     }
 
     return TrialMatchResult(
@@ -285,15 +464,20 @@ def evaluate_patient_against_protocol(
         phase=proto.phase,
         match_status=match_status,
         match_status_label=match_status_label,
+        evaluation_state=evaluation_state,
         eligibility_classification=eligibility_classification,
-        is_investigator_verified=is_verified,
+        protocol_source_type=protocol_source_type,
+        is_investigator_verified=is_verified and evaluation_state == "ELIGIBLE",
         match_score_pct=score_pct,
         passed_criteria_count=passed_count,
         total_criteria_count=total_count,
+        has_unverified_protocol_criteria=protocol_has_unverified_rules or protocol_unextracted_or_ocr,
+        has_conflicting_protocol_criteria=protocol_has_conflicts,
+        protocol_review_warnings=review_warnings,
         criteria_breakdown=checks,
         recruitment_acceleration_opportunity=opportunity,
         patient_burden_summary=burden_summary,
-        investigator_confirmation_required=not is_verified,
+        investigator_confirmation_required=not (is_verified and evaluation_state == "ELIGIBLE"),
         investigator_disclaimer=INVESTIGATOR_DISCLAIMER,
     )
 
@@ -316,7 +500,7 @@ def _evaluate_portfolio(
         for p_id, p_json in rows:
             try:
                 p_data = json.loads(p_json)
-                proto = ClinicalTrialProtocol(**p_data)
+                proto = normalize_uploaded_protocol_record(ClinicalTrialProtocol(**p_data))
                 if any(m.protocol_id == proto.protocol_id for m in matches):
                     continue
                 matches.append(evaluate_patient_against_protocol(patient, proto, provenance=provenance))

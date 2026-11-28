@@ -44,13 +44,26 @@ interface WhatIfSensitivityConsoleProps {
 
 function getBaselineFromProtocol(protocol: ClinicalProtocol) {
   const filters = protocol.eligibility?.structured_filters ?? {};
+  const explicitMinEgfr = typeof filters.min_egfr === 'number' ? filters.min_egfr : null;
+  const explicitMaxEcog = typeof filters.max_ecog === 'number' ? filters.max_ecog : null;
+  const explicitMaxBilirubin =
+    typeof filters.max_total_bilirubin === 'number' ? filters.max_total_bilirubin : null;
+  const explicitAllowStableBrainMets =
+    typeof filters.allow_stable_brain_mets === 'boolean' ? filters.allow_stable_brain_mets : null;
+  const explicitMaxPriorLines =
+    typeof filters.max_prior_lines === 'number' ? filters.max_prior_lines : null;
+
   return {
-    minEgfr: typeof filters.min_egfr === 'number' ? filters.min_egfr : 50,
-    maxEcog: typeof filters.max_ecog === 'number' ? filters.max_ecog : 1,
-    maxBilirubin: typeof filters.max_total_bilirubin === 'number' ? filters.max_total_bilirubin : 1.5,
-    allowStableBrainMets:
-      typeof filters.allow_stable_brain_mets === 'boolean' ? filters.allow_stable_brain_mets : true,
-    maxPriorLines: typeof filters.max_prior_lines === 'number' ? filters.max_prior_lines : 2,
+    explicitMinEgfr,
+    explicitMaxEcog,
+    explicitMaxBilirubin,
+    explicitAllowStableBrainMets,
+    explicitMaxPriorLines,
+    minEgfr: explicitMinEgfr ?? 50,
+    maxEcog: explicitMaxEcog ?? 1,
+    maxBilirubin: explicitMaxBilirubin ?? 1.5,
+    allowStableBrainMets: explicitAllowStableBrainMets ?? true,
+    maxPriorLines: explicitMaxPriorLines ?? 2,
   };
 }
 
@@ -154,7 +167,7 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
         const newRetention = await onCalculateRetention(
           enrolledForCurve,
           effectivePbi,
-          protocol.study_duration_weeks,
+          protocol.study_duration_weeks ?? 52,
           protocol.burden?.peak_burden_weeks,
           controller.signal
         );
@@ -256,8 +269,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
   const totalPopulation = funnelData?.total_population ?? 10000;
   const endRetention =
     retentionData.length > 0 ? retentionData[retentionData.length - 1]?.retained_percentage : null;
+  const effectiveDuration = protocol.study_duration_weeks ?? 52;
   const peakWeekRef = protocol.burden?.peak_burden_weeks?.find(
-    (w) => w >= 0 && w <= protocol.study_duration_weeks
+    (w) => w >= 0 && w <= effectiveDuration
   );
 
   return (
@@ -380,7 +394,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                     Renal Clearance Cutoff (eGFR)
                   </label>
                   <span className="text-[10px] text-charcoal-500 font-mono">
-                    Protocol baseline: {baseline.minEgfr} mL/min/1.73m²
+                    {baseline.explicitMinEgfr !== null
+                      ? `Protocol baseline: ${baseline.explicitMinEgfr} mL/min/1.73m²`
+                      : 'Not specified in protocol (exploratory counterfactual)'}
                   </span>
                 </div>
                 
@@ -419,7 +435,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
 
               <div className="flex justify-between text-[10px] text-charcoal-400 font-mono">
                 <span>30 (CKD Stg 3)</span>
-                <span className="text-terracotta-600 font-bold">{baseline.minEgfr} (Baseline)</span>
+                <span className="text-terracotta-600 font-bold">
+                  {baseline.explicitMinEgfr !== null ? `${baseline.explicitMinEgfr} (Baseline)` : 'Unspecified'}
+                </span>
                 <span>75 (Restrictive)</span>
               </div>
             </div>
@@ -432,7 +450,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                     ECOG Functional Performance
                   </label>
                   <span className="text-[10px] text-charcoal-500 font-mono">
-                    Protocol baseline: ECOG ≤ {baseline.maxEcog}
+                    {baseline.explicitMaxEcog !== null
+                      ? `Protocol baseline: ECOG ≤ ${baseline.explicitMaxEcog}`
+                      : 'Not specified in protocol (exploratory counterfactual)'}
                   </span>
                 </div>
               </div>
@@ -449,7 +469,7 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                         : 'bg-white text-charcoal-700 border-linen-300 hover:bg-linen-100'
                     }`}
                   >
-                    ECOG ≤ {val} {val === baseline.maxEcog && '(Base)'}
+                    ECOG ≤ {val} {baseline.explicitMaxEcog === val && '(Base)'}
                   </button>
                 ))}
               </div>
@@ -463,7 +483,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                     Total Serum Bilirubin
                   </label>
                   <span className="text-[10px] text-charcoal-500 font-mono">
-                    Protocol baseline: ≤ {baseline.maxBilirubin} mg/dL
+                    {baseline.explicitMaxBilirubin !== null
+                      ? `Protocol baseline: ≤ ${baseline.explicitMaxBilirubin} mg/dL`
+                      : 'Not specified in protocol (exploratory counterfactual)'}
                   </span>
                 </div>
                 
@@ -499,7 +521,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                     Permit Stable Treated CNS Lesions
                   </span>
                   <span className="text-[11px] text-charcoal-500">
-                    Active/untreated brain metastases remain excluded under safety criteria.
+                    {baseline.explicitAllowStableBrainMets === null
+                      ? 'Not specified in protocol (exploratory counterfactual).'
+                      : 'Active/untreated brain metastases remain excluded under safety criteria.'}
                   </span>
                 </div>
                 <input
@@ -519,7 +543,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                     Permitted Max Prior Systemic Therapies
                   </label>
                   <span className="text-[10px] text-charcoal-500 font-mono">
-                    Protocol baseline: ≤ {baseline.maxPriorLines} prior lines
+                    {baseline.explicitMaxPriorLines !== null
+                      ? `Protocol baseline: ≤ ${baseline.explicitMaxPriorLines} prior lines`
+                      : 'Not specified in protocol (exploratory counterfactual)'}
                   </span>
                 </div>
               </div>
@@ -659,7 +685,9 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
                 <div className="flex items-center justify-between">
                   <div>
                     <h3 className="font-serif font-bold text-sm text-charcoal-900">
-                      Projected {protocol.study_duration_weeks}-Week Subject Retention Trajectory
+                      {protocol.study_duration_weeks != null
+                        ? `Projected ${protocol.study_duration_weeks}-Week Subject Retention Trajectory`
+                        : 'Projected Subject Retention Trajectory'}
                     </h3>
                     <span className="text-[11px] text-charcoal-500 font-mono block">
                       Simulated subject dropout decay as a function of cumulative protocol fatigue & visit spikes.

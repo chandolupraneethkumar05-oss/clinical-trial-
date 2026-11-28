@@ -426,4 +426,92 @@ describe('PatientPortal clinical safety, provenance, validation & concurrency', 
     await Promise.resolve();
     expect(screen.queryByText(/Stale Trial Result/i)).toBeNull();
   });
+
+  it('displays Incomplete — Review Pending and protocol conflict warnings when match_score_pct is null', async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/patient/screenings') || url.includes('/api/v1/patient/interests')) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      if (url.endsWith('/api/v1/patient/screen-eligibility')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              screening_id: 'SCR-CONFLICT-01',
+              patient_id: TEST_PATIENT_USER.id,
+              data_provenance: 'patient_reported',
+              provenance_verified: false,
+              is_synthetic_data: false,
+              matches: [
+                {
+                  protocol_id: 'PS-EXT-CONFLICT-01',
+                  title: 'Conflicting Trial Extraction',
+                  indication: 'NSCLC',
+                  phase: 'Phase II',
+                  match_status: 'REQUIRES_REVIEW',
+                  match_status_label: 'Requires Investigator Review (Conflicting Protocol Criteria)',
+                  evaluation_state: 'INSUFFICIENT_INFORMATION',
+                  eligibility_classification: 'REQUIRES_INVESTIGATOR_REVIEW',
+                  protocol_source_type: 'UPLOADED_PROTOCOL',
+                  is_investigator_verified: false,
+                  match_score_pct: null,
+                  passed_criteria_count: 1,
+                  total_criteria_count: 2,
+                  has_unverified_protocol_criteria: true,
+                  has_conflicting_protocol_criteria: true,
+                  protocol_review_warnings: ['Conflicting renal eGFR/CrCl cutoffs detected: 45, 60 mL/min.'],
+                  criteria_breakdown: [
+                    {
+                      criterion: 'Conflicting renal clearance (eGFR) thresholds detected',
+                      category: 'Protocol Extraction Conflict',
+                      status: 'NEEDS_INVESTIGATOR_REVIEW',
+                      passed: false,
+                      patient_value: 'Pending protocol resolution',
+                      required_threshold: 'Conflicting or ambiguous in protocol',
+                      impact_note: 'Human verification required.',
+                      source_type: 'PDF_EXTRACTED',
+                      source_page: 2,
+                      review_status: 'AMBIGUOUS',
+                      conflict_details: 'Conflicting renal eGFR/CrCl cutoffs detected: 45, 60 mL/min.',
+                    },
+                  ],
+                  patient_burden_summary: {
+                    pbi_score: null,
+                    attrition_risk_tier: 'Unspecified',
+                    total_study_visits: 0,
+                    study_duration_weeks: null,
+                    total_clinic_hours: null,
+                    travel_distance_miles: null,
+                    telehealth_eligible_visits: 0,
+                  },
+                },
+              ],
+              recruitment_support_summary: 'Review required.',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <PatientPortal
+        user={TEST_PATIENT_USER}
+        onSignOut={vi.fn()}
+        onSwitchPersona={vi.fn()}
+        onOpenAuth={vi.fn()}
+      />
+    );
+
+    fillRequiredClinicalInputs();
+    fireEvent.click(screen.getByRole('button', { name: /Run Eligibility Screening/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Incomplete — Review Pending/i)).toBeTruthy();
+      expect(screen.getByText(/Protocol Contains Conflicting Eligibility Rules/i)).toBeTruthy();
+      expect(screen.getAllByText(/Conflicting renal eGFR\/CrCl cutoffs detected/i).length).toBeGreaterThanOrEqual(1);
+    });
+  });
 });

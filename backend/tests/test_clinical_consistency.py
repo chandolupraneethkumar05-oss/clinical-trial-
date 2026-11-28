@@ -216,9 +216,13 @@ def test_missing_optional_fields_never_invent_defaults_or_misleading_labels(pati
     for match in data["matches"]:
         # Missing distance_to_center_miles must remain None, never 25.0 or 28.5
         assert match["patient_burden_summary"]["travel_distance_miles"] is None
-        assert match["patient_burden_summary"]["study_duration_weeks"] >= 4
+        dur_wks = match["patient_burden_summary"]["study_duration_weeks"]
+        if dur_wks is not None:
+            assert dur_wks >= 4
         # Missing CNS / autoimmune / EGFR must trigger review (cannot become PRELIMINARY_MATCH, POTENTIALLY_ELIGIBLE, or verified)
         assert match["match_status"] not in {"POTENTIALLY_ELIGIBLE", "PRELIMINARY_MATCH", "INVESTIGATOR_VERIFIED_ELIGIBLE"}
+        if match["match_status"] == "REQUIRES_REVIEW":
+            assert match["match_score_pct"] is None
         assert match["is_investigator_verified"] is False
 
         for chk in match["criteria_breakdown"]:
