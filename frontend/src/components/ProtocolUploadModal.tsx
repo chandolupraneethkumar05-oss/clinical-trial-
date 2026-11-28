@@ -42,11 +42,15 @@ interface ProtocolTemplateSummary {
   highlights: string[];
 }
 
-const FALLBACK_TEMPLATES: ProtocolTemplateSummary[] = [
-  { type: 'nsclc', label: 'Phase III · NSCLC', short_name: 'Anti-PD-1 + Chemotherapy', highlights: [] },
-  { type: 'tnbc', label: 'Phase II · TNBC', short_name: 'ADC + IO Combination', highlights: [] },
-  { type: 'myeloma', label: 'Phase III · Myeloma', short_name: 'BCMA Bispecific Antibody', highlights: [] },
+const EXTRACTION_TIMEOUT_MS = 45000;
+
+const SAMPLE_TEMPLATES_FALLBACK: ProtocolTemplateSummary[] = [
+  { type: 'nsclc', label: 'Phase III · NSCLC (Sample)', short_name: 'Anti-PD-1 + Chemotherapy', highlights: ['Offline Sample'] },
+  { type: 'tnbc', label: 'Phase II · TNBC (Sample)', short_name: 'ADC + IO Combination', highlights: ['Offline Sample'] },
+  { type: 'myeloma', label: 'Phase III · Myeloma (Sample)', short_name: 'BCMA Bispecific Antibody', highlights: ['Offline Sample'] },
 ];
+
+type TemplatesSourceState = 'loading' | 'backend' | 'empty' | 'offline_error' | 'offline_sample';
 
 const TEMPLATE_VISUAL_MAP: Record<string, { icon: typeof Zap; color: keyof typeof colorMap }> = {
   nsclc: { icon: Zap, color: 'terracotta' },
@@ -88,7 +92,10 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedSample, setSelectedSample] = useState<string | null>(null);
-  const [templates, setTemplates] = useState<ProtocolTemplateSummary[]>(FALLBACK_TEMPLATES);
+  const [templates, setTemplates] = useState<ProtocolTemplateSummary[]>([]);
+  const [templatesSource, setTemplatesSource] = useState<TemplatesSourceState>('loading');
+  const [templatesError, setTemplatesError] = useState<string>('');
+  const [templatesReloadNonce, setTemplatesReloadNonce] = useState<number>(0);
   const [maxUploadMb, setMaxUploadMb] = useState<number>(25);
   const [savedProtocols, setSavedProtocols] = useState<ClinicalProtocol[]>([]);
   const [errorMessage, setErrorMessage] = useState('');
@@ -96,28 +103,85 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activeReqIdRef = useRef<number>(0);
+  const templatesReqIdRef = useRef<number>(0);
+  const isSubmittingRef = useRef<boolean>(false);
   const isMountedRef = useRef(true);
+
+  const cancelInFlightAction = useCallback(() => {
+    activeReqIdRef.current += 1;
+    isSubmittingRef.current = false;
+    if (requestTimeoutRef.current) {
+      clearTimeout(requestTimeoutRef.current);
+      requestTimeoutRef.current = null;
+    }
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
     const controller = new AbortController();
+    const tReqId = ++templatesReqIdRef.current;
 
     async function fetchTemplates() {
+      setTemplatesLoadingState();
       try {
         const res = await fetch(apiUrl('/api/v1/protocol/templates'), { signal: controller.signal });
-        if (!res.ok) return;
+        if (controller.signal.aborted || !isMountedRef.current || tReqId !== templatesReqIdRef.current) return;
         const parsed = await parseJsonSafe(res);
-        if (!isMountedRef.current || !parsed || typeof parsed !== 'object') return;
-        const payload = parsed as { max_pdf_upload_mb?: number; templates?: ProtocolTemplateSummary[] };
+        if (controller.signal.aborted || !isMountedRef.current || tReqId !== templatesReqIdRef.current) return;
+        if (!res.ok) {
+          setTemplates([]);
+          setTemplatesSource('offline_error');
+          setTemplatesError(extractApiErrorMessage(parsed, `Server returned HTTP ${res.status}.`));
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          setTemplates([]);
+          setTemplatesSource('offline_error');
+          setTemplatesError('Server returned an invalid template catalog payload.');
+          return;
+        }
+        const payload = parsed as { max_pdf_upload_mb?: unknown; templates?: unknown };
         if (typeof payload.max_pdf_upload_mb === 'number' && payload.max_pdf_upload_mb > 0) {
           setMaxUploadMb(payload.max_pdf_upload_mb);
         }
-        if (Array.isArray(payload.templates) && payload.templates.length > 0) {
-          setTemplates(payload.templates);
+        if (!Array.isArray(payload.templates)) {
+          setTemplates([]);
+          setTemplatesSource('offline_error');
+          setTemplatesError('Template catalog missing expected templates array.');
+          return;
         }
-      } catch {
-        // Non-fatal: keep clickable canonical template slugs without fabricated metrics
+        if (payload.templates.length === 0) {
+          setTemplates([]);
+          setTemplatesSource('empty');
+          setTemplatesError('');
+          return;
+        }
+        setTemplates(payload.templates as ProtocolTemplateSummary[]);
+        setTemplatesSource('backend');
+        setTemplatesError('');
+      } catch (err: unknown) {
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
+        if (!isMountedRef.current || tReqId !== templatesReqIdRef.current) return;
+        setTemplates([]);
+        setTemplatesSource('offline_error');
+        setTemplatesError(err instanceof Error ? err.message : 'Unable to reach protocol template catalog API.');
       }
+    }
+
+    function setTemplatesLoadingState() {
+      setTemplatesSource('loading');
+      setTemplatesError('');
     }
 
     async function fetchSavedProtocols() {
@@ -148,9 +212,9 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
     return () => {
       isMountedRef.current = false;
       controller.abort();
-      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      cancelInFlightAction();
     };
-  }, [onUnauthorized]);
+  }, [onUnauthorized, templatesReloadNonce, cancelInFlightAction]);
 
   // Cycle through loading messages
   useEffect(() => {
@@ -164,6 +228,42 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
     return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
   }, [uploadState]);
 
+  const validateAndSelectFile = useCallback(
+    (file: File | undefined) => {
+      if (!file) return;
+      cancelInFlightAction();
+      setLoadedProtocol(null);
+      setSelectedSample(null);
+
+      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      if (!isPdf) {
+        setSelectedFile(null);
+        setUploadState('error');
+        setErrorMessage('Only PDF files (.pdf) are accepted.');
+        return;
+      }
+      if (file.size === 0) {
+        setSelectedFile(null);
+        setUploadState('error');
+        setErrorMessage('Selected PDF file is empty (0 bytes).');
+        return;
+      }
+      const maxBytes = maxUploadMb * 1024 * 1024;
+      if (file.size > maxBytes) {
+        const mbSize = (file.size / (1024 * 1024)).toFixed(1);
+        setSelectedFile(null);
+        setUploadState('error');
+        setErrorMessage(`Selected PDF (${mbSize} MB) exceeds the ${maxUploadMb} MB maximum upload limit.`);
+        return;
+      }
+
+      setSelectedFile(file);
+      setUploadState('idle');
+      setErrorMessage('');
+    },
+    [cancelInFlightAction, maxUploadMb]
+  );
+
   // ── Drag & Drop ───────────────────────────────────────────────────────────
   const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -175,31 +275,34 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
     setIsDragging(false);
   }, []);
 
-  const handleDrop = useCallback((e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    const isPdf = file && (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'));
-    if (isPdf) {
-      setSelectedFile(file);
-      setSelectedSample(null);
-      setErrorMessage('');
-    } else {
-      setErrorMessage('Only PDF files are accepted.');
-    }
-  }, []);
+  const handleDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setIsDragging(false);
+      validateAndSelectFile(e.dataTransfer.files[0]);
+    },
+    [validateAndSelectFile]
+  );
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setSelectedFile(file);
-      setSelectedSample(null);
-      setErrorMessage('');
-    }
+    validateAndSelectFile(e.target.files?.[0]);
+    e.target.value = '';
   };
 
   // ── Load Sample Protocol ──────────────────────────────────────────────────
   const handleLoadSample = async (protocolType: string) => {
+    if (isSubmittingRef.current) return;
+    cancelInFlightAction();
+    isSubmittingRef.current = true;
+    const reqId = ++activeReqIdRef.current;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    let timedOut = false;
+    requestTimeoutRef.current = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, EXTRACTION_TIMEOUT_MS);
+
     setSelectedSample(protocolType);
     setSelectedFile(null);
     setLoadingMsgIdx(0);
@@ -207,9 +310,11 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
     setErrorMessage('');
 
     try {
-      const res = await fetch(apiUrl(`/api/v1/protocol/sample/${protocolType}`));
+      const res = await fetch(apiUrl(`/api/v1/protocol/sample/${protocolType}`), {
+        signal: controller.signal,
+      });
       const data = await parseJsonSafe(res);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== activeReqIdRef.current || controller.signal.aborted) return;
       if (!res.ok) {
         throw new Error(extractApiErrorMessage(data, `Server returned HTTP ${res.status}.`));
       }
@@ -222,20 +327,47 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
       const delay = protocol.extraction_status === 'heuristic_fallback' ? 1200 : 600;
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       timeoutRef.current = setTimeout(() => {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && reqId === activeReqIdRef.current) {
           void onProtocolLoaded(protocol);
         }
       }, delay);
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== activeReqIdRef.current) return;
+      if ((err as Error)?.name === 'AbortError' && !timedOut) return;
       setUploadState('error');
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to load sample protocol.');
+      setErrorMessage(
+        timedOut
+          ? 'Template load timed out. Please check backend connectivity and try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load sample protocol.'
+      );
+    } finally {
+      if (requestTimeoutRef.current) {
+        clearTimeout(requestTimeoutRef.current);
+        requestTimeoutRef.current = null;
+      }
+      if (reqId === activeReqIdRef.current) {
+        isSubmittingRef.current = false;
+        activeAbortRef.current = null;
+      }
     }
   };
 
   // ── Upload PDF ────────────────────────────────────────────────────────────
   const handleUploadPDF = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || isSubmittingRef.current) return;
+    cancelInFlightAction();
+    isSubmittingRef.current = true;
+    const reqId = ++activeReqIdRef.current;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    let timedOut = false;
+    requestTimeoutRef.current = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, EXTRACTION_TIMEOUT_MS);
+
     setLoadingMsgIdx(0);
     setUploadState('loading');
     setErrorMessage('');
@@ -252,6 +384,7 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
         method: 'POST',
         headers,
         body: form,
+        signal: controller.signal,
       });
 
       if (res.status === 401) {
@@ -260,7 +393,7 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
       }
 
       const data = await parseJsonSafe(res);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== activeReqIdRef.current || controller.signal.aborted) return;
 
       if (!res.ok) {
         throw new Error(extractApiErrorMessage(data, `Server error ${res.status}`));
@@ -275,29 +408,61 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
       const delay = protocol.extraction_status === 'heuristic_fallback' ? 1200 : 600;
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       timeoutRef.current = setTimeout(() => {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && reqId === activeReqIdRef.current) {
           void onProtocolLoaded(protocol);
         }
       }, delay);
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== activeReqIdRef.current) return;
+      if ((err as Error)?.name === 'AbortError' && !timedOut) return;
       setUploadState('error');
       setErrorMessage(
-        err instanceof Error ? err.message : 'PDF extraction failed. Please try again.'
+        timedOut
+          ? 'PDF extraction timed out after 45s. Please try a smaller file or verify backend health.'
+          : err instanceof Error
+            ? err.message
+            : 'PDF extraction failed. Please try again.'
       );
+    } finally {
+      if (requestTimeoutRef.current) {
+        clearTimeout(requestTimeoutRef.current);
+        requestTimeoutRef.current = null;
+      }
+      if (reqId === activeReqIdRef.current) {
+        isSubmittingRef.current = false;
+        activeAbortRef.current = null;
+      }
     }
   };
 
   const reset = () => {
+    cancelInFlightAction();
     setUploadState('idle');
+    setLoadedProtocol(null);
     setSelectedFile(null);
     setSelectedSample(null);
     setErrorMessage('');
   };
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        cancelInFlightAction();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [cancelInFlightAction, onClose]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
-         style={{ background: 'rgba(15,15,20,0.72)', backdropFilter: 'blur(8px)' }}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Load Clinical Trial Protocol"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: 'rgba(15,15,20,0.72)', backdropFilter: 'blur(8px)' }}
+    >
       <div
         className="relative bg-white rounded-2xl shadow-2xl border border-linen-200 w-full max-w-2xl overflow-hidden"
         style={{ maxHeight: '90vh', overflowY: 'auto' }}
@@ -316,8 +481,13 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
             </div>
           </div>
           <button
-            onClick={onClose}
-            className="text-charcoal-500 hover:text-white transition-colors p-1 rounded-lg hover:bg-charcoal-800"
+            type="button"
+            aria-label="Close upload modal"
+            onClick={() => {
+              cancelInFlightAction();
+              onClose();
+            }}
+            className="text-charcoal-500 hover:text-white transition-colors p-1 rounded-lg hover:bg-charcoal-800 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -348,6 +518,13 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
                 }}
               />
             </div>
+            <button
+              type="button"
+              onClick={reset}
+              className="px-3.5 py-1.5 rounded-lg border border-linen-300 bg-white hover:bg-linen-100 text-xs font-medium text-charcoal-700 cursor-pointer"
+            >
+              Cancel Upload
+            </button>
           </div>
         )}
 
@@ -391,52 +568,91 @@ export const ProtocolUploadModal: FC<ProtocolUploadModalProps> = ({
           <div className="space-y-3">
             <div className="flex items-center space-x-2">
               <span className="text-[10px] font-mono font-semibold text-charcoal-500 uppercase tracking-widest">
-                Built-In Templates
+                {templatesSource === 'backend'
+                  ? 'Built-In Templates (Live Server Catalog)'
+                  : templatesSource === 'offline_sample'
+                    ? 'Offline Sample Shortcuts (Server Unavailable)'
+                    : 'Built-In Templates'}
               </span>
               <div className="flex-1 h-px bg-linen-200" />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {templates.map((sp) => {
-                const visual = TEMPLATE_VISUAL_MAP[sp.type] ?? TEMPLATE_VISUAL_MAP.nsclc;
-                const Icon = visual.icon;
-                const c = colorMap[visual.color];
-                const isSelected = selectedSample === sp.type;
-                return (
+            {templatesSource === 'loading' && (
+              <div className="p-3.5 rounded-xl border border-linen-200 bg-linen-50 text-xs font-mono text-charcoal-500 flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-terracotta-600" />
+                <span>Loading protocol templates from backend...</span>
+              </div>
+            )}
+
+            {(templatesSource === 'offline_error' || templatesSource === 'empty') && (
+              <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50/70 text-xs text-amber-900 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-semibold">
+                      {templatesSource === 'empty'
+                        ? 'No built-in templates returned by server.'
+                        : 'Backend template metadata unavailable.'}
+                    </p>
+                    {templatesError && <p className="text-[11px] font-mono text-amber-800 mt-0.5">{templatesError}</p>}
+                  </div>
                   <button
-                    key={sp.type}
-                    onClick={() => handleLoadSample(sp.type)}
-                    disabled={uploadState === 'loading'}
-                    className={`text-left p-3.5 rounded-xl border transition-all duration-150 ${
-                      isSelected ? c.selected : `bg-white ${c.border} border`
-                    } disabled:opacity-50 disabled:cursor-not-allowed group`}
+                    type="button"
+                    onClick={() => setTemplatesReloadNonce((n) => n + 1)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
                   >
-                    <div className={`h-8 w-8 rounded-lg ${c.bg} flex items-center justify-center mb-2.5`}>
-                      <Icon className={`h-4 w-4 ${c.icon}`} />
-                    </div>
-                    <div className="space-y-0.5 mb-2">
-                      <p className="text-[10px] font-mono text-charcoal-500">{sp.label}</p>
-                      <p className="text-xs font-semibold text-charcoal-900 leading-tight">
-                        {sp.short_name}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {sp.highlights.length > 0 ? (
-                        sp.highlights.map((tag) => (
+                    Retry
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTemplates(SAMPLE_TEMPLATES_FALLBACK);
+                    setTemplatesSource('offline_sample');
+                  }}
+                  className="text-[11px] font-mono text-terracotta-700 hover:underline cursor-pointer"
+                >
+                  Show Offline Sample Shortcuts (Demo Only)
+                </button>
+              </div>
+            )}
+
+            {(templatesSource === 'backend' || templatesSource === 'offline_sample') && templates.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {templates.map((sp) => {
+                  const visual = TEMPLATE_VISUAL_MAP[sp.type] ?? TEMPLATE_VISUAL_MAP.nsclc;
+                  const Icon = visual.icon;
+                  const c = colorMap[visual.color];
+                  const isSelected = selectedSample === sp.type;
+                  return (
+                    <button
+                      key={sp.type}
+                      onClick={() => handleLoadSample(sp.type)}
+                      disabled={uploadState === 'loading'}
+                      className={`text-left p-3.5 rounded-xl border transition-all duration-150 ${
+                        isSelected ? c.selected : `bg-white ${c.border} border`
+                      } disabled:opacity-50 disabled:cursor-not-allowed group`}
+                    >
+                      <div className={`h-8 w-8 rounded-lg ${c.bg} flex items-center justify-center mb-2.5`}>
+                        <Icon className={`h-4 w-4 ${c.icon}`} />
+                      </div>
+                      <div className="space-y-0.5 mb-2">
+                        <p className="text-[10px] font-mono text-charcoal-500">{sp.label}</p>
+                        <p className="text-xs font-semibold text-charcoal-900 leading-tight">
+                          {sp.short_name}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {sp.highlights.map((tag) => (
                           <span key={tag} className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full ${c.tag}`}>
                             {tag}
                           </span>
-                        ))
-                      ) : (
-                        <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full ${c.tag}`}>
-                          Load Template
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                        ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Divider */}

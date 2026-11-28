@@ -1,8 +1,19 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type { FC } from 'react';
 import type { AuthUser } from '../types/auth';
 import type { PublicOverviewResponse } from '../types/overview';
 import { apiFetchJson } from '../lib/api';
+
+function isValidOverviewPayload(data: unknown): data is PublicOverviewResponse {
+  if (!data || typeof data !== 'object') return false;
+  const obj = data as Partial<PublicOverviewResponse>;
+  return (
+    typeof obj.cohort_patient_count === 'number' &&
+    Boolean(obj.cohort_averages) &&
+    Boolean(obj.baseline_nsclc && typeof obj.baseline_nsclc === 'object') &&
+    Boolean(obj.simulation_scenarios?.baseline && obj.simulation_scenarios?.scenarioA && obj.simulation_scenarios?.scenarioB)
+  );
+}
 import { UserMenu } from './UserMenu';
 import { KineticSculptureCanvas } from './KineticSculptureCanvas';
 import { 
@@ -97,6 +108,17 @@ export const LandingPage: FC<LandingPageProps> = ({
     setIsTourOpen(true);
   };
 
+  useEffect(() => {
+    if (!isTourOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsTourOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isTourOpen]);
+
   // Active Case Study tab state (maps cleanly to live backend protocols)
   const [activeCaseStudy, setActiveCaseStudy] = useState<'nsclc' | 'breast' | 'myeloma'>('nsclc');
 
@@ -105,8 +127,10 @@ export const LandingPage: FC<LandingPageProps> = ({
   const [overviewLoading, setOverviewLoading] = useState<boolean>(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [overviewReloadNonce, setOverviewReloadNonce] = useState<number>(0);
+  const overviewReqIdRef = useRef<number>(0);
 
   const handleRetryOverview = useCallback(() => {
+    setOverview(null);
     setOverviewLoading(true);
     setOverviewError(null);
     setOverviewReloadNonce((n) => n + 1);
@@ -114,23 +138,29 @@ export const LandingPage: FC<LandingPageProps> = ({
 
   useEffect(() => {
     const controller = new AbortController();
+    const reqId = ++overviewReqIdRef.current;
 
     async function fetchOverview() {
       try {
         const data = await apiFetchJson<PublicOverviewResponse>('/api/v1/system/public-overview', {
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || reqId !== overviewReqIdRef.current) return;
+        if (!isValidOverviewPayload(data)) {
+          setOverview(null);
+          setOverviewError('Received invalid backend overview payload.');
+          return;
+        }
         setOverview(data);
         setOverviewError(null);
       } catch (err: unknown) {
-        if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+        if ((err as Error)?.name === 'AbortError' || controller.signal.aborted || reqId !== overviewReqIdRef.current) return;
         setOverview(null);
         setOverviewError(
           err instanceof Error ? err.message : 'Unable to reach live backend overview telemetry.'
         );
       } finally {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && reqId === overviewReqIdRef.current) {
           setOverviewLoading(false);
         }
       }
@@ -169,23 +199,28 @@ export const LandingPage: FC<LandingPageProps> = ({
           ? 'bg-linen-100/90 backdrop-blur-md border-b border-linen-300 text-charcoal-900 shadow-xs' 
           : 'bg-charcoal-950/75 backdrop-blur-md border-b border-white/10 text-white'
       }`}>
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-20 flex items-center justify-between">
-          <div className="flex items-center space-x-3 cursor-pointer" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
-            <div className="h-10 w-10 rounded-xl bg-terracotta-600 flex items-center justify-center text-white shadow-md ring-1 ring-white/20">
-              <ShieldCheck className="h-5 w-5" />
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 sm:h-20 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            aria-label="ProtocolShield Home"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            className="flex items-center space-x-1.5 sm:space-x-3 cursor-pointer shrink-0 text-left"
+          >
+            <div className="h-7 w-7 sm:h-10 sm:w-10 rounded-xl bg-terracotta-600 flex items-center justify-center text-white shadow-md ring-1 ring-white/20">
+              <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" />
             </div>
-            <div className="flex items-baseline space-x-1.5">
-              <span className={`font-serif text-2xl font-bold tracking-tight transition-colors ${
+            <div className="flex items-baseline space-x-1 sm:space-x-1.5">
+              <span className={`font-serif text-base sm:text-2xl font-bold tracking-tight transition-colors ${
                 isLightHeader ? 'text-charcoal-900' : 'text-white'
               }`}>
                 ProtocolShield
               </span>
-              <span className="h-2 w-2 rounded-full bg-terracotta-500" />
+              <span className="h-1.5 w-1.5 sm:h-2 sm:w-2 rounded-full bg-terracotta-500" />
             </div>
-          </div>
+          </button>
 
           {/* Nav Menu */}
-          <nav className={`hidden md:flex items-center space-x-8 text-xs font-medium transition-colors ${
+          <nav className={`hidden xl:flex items-center space-x-6 xl:space-x-8 text-xs font-medium transition-colors ${
             isLightHeader ? 'text-charcoal-600' : 'text-slate-300'
           }`}>
             <a href="#paradox" className={isLightHeader ? 'hover:text-charcoal-900' : 'hover:text-white'}>The Paradox</a>
@@ -197,7 +232,7 @@ export const LandingPage: FC<LandingPageProps> = ({
           </nav>
 
           {/* Actions */}
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
             <UserMenu
               user={user}
               onOpenAuth={onOpenAuth}
@@ -206,10 +241,12 @@ export const LandingPage: FC<LandingPageProps> = ({
             />
 
             <button
+              type="button"
+              aria-label="Launch Studio"
               onClick={onLaunchStudio}
-              className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-full text-xs font-semibold bg-terracotta-600 hover:bg-terracotta-500 text-white shadow-lg shadow-terracotta-900/30 transition-all duration-200 hover:scale-[1.02] border border-terracotta-500/80 cursor-pointer"
+              className="inline-flex items-center space-x-1.5 sm:space-x-2 px-3 py-2 sm:px-5 sm:py-2.5 rounded-full text-xs font-semibold bg-terracotta-600 hover:bg-terracotta-500 text-white shadow-lg shadow-terracotta-900/30 transition-all duration-200 hover:scale-[1.02] border border-terracotta-500/80 cursor-pointer whitespace-nowrap"
             >
-              <span>Launch Studio</span>
+              <span><span className="hidden sm:inline">Launch </span>Studio</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -544,7 +581,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                         </span>
                       </div>
                       <p className="text-[11px] text-charcoal-500 mt-1 pl-4">
-                        {scenarios?.baseline.description ?? 'eGFR < 60 mL/min • Baseline Visits & Biopsy Schedule'}
+                        {scenarios?.baseline.description ?? 'Baseline renal threshold, scheduled visits & biopsy schedule (awaiting backend)'}
                       </p>
                     </div>
                     <span className="text-xs font-mono font-bold text-terracotta-700">
@@ -628,7 +665,9 @@ export const LandingPage: FC<LandingPageProps> = ({
                   </div>
                   <div className="flex items-center space-x-2">
                     <span className="text-xs font-mono font-bold bg-white px-3 py-1 rounded-full border border-linen-300 text-charcoal-800">
-                      Week 0 → {baselineNsclc?.study_duration_weeks ?? 52}
+                      {baselineNsclc?.study_duration_weeks != null
+                        ? `Week 0 → ${baselineNsclc.study_duration_weeks}`
+                        : 'Study Horizon —'}
                     </span>
                   </div>
                 </div>
@@ -648,7 +687,11 @@ export const LandingPage: FC<LandingPageProps> = ({
                 {/* Dynamic Metric Ticker Strip */}
                 <div className="grid grid-cols-3 gap-3">
                   <div className="bg-white p-3.5 rounded-2xl border border-linen-200">
-                    <span className="text-[10px] font-mono text-charcoal-400 block">WK {baselineNsclc?.study_duration_weeks ?? 52} RETENTION</span>
+                    <span className="text-[10px] font-mono text-charcoal-400 block">
+                      {baselineNsclc?.study_duration_weeks != null
+                        ? `WK ${baselineNsclc.study_duration_weeks} RETENTION`
+                        : 'ENDPOINT RETENTION'}
+                    </span>
                     <span className="font-serif text-2xl font-bold text-charcoal-900">
                       {activeData ? `${activeData.retentionAt52}%` : '—'}
                     </span>
@@ -699,12 +742,14 @@ export const LandingPage: FC<LandingPageProps> = ({
                           formatter={(val: any) => [`${val}% retained`, 'Active Trial Cohort']}
                           labelFormatter={(label) => `Study Week ${label}`}
                         />
-                        <ReferenceLine
-                          x={baselineNsclc?.clause_diagnostics.biopsy.peak_week ?? 12}
-                          stroke="#c84b31"
-                          strokeDasharray="3 3"
-                          label={{ value: 'Biopsy Assessment', fill: '#c84b31', fontSize: 10 }}
-                        />
+                        {baselineNsclc?.clause_diagnostics?.biopsy?.peak_week != null && (
+                          <ReferenceLine
+                            x={baselineNsclc.clause_diagnostics.biopsy.peak_week}
+                            stroke="#c84b31"
+                            strokeDasharray="3 3"
+                            label={{ value: 'Biopsy Assessment', fill: '#c84b31', fontSize: 10 }}
+                          />
+                        )}
                         <Area type="monotone" dataKey="retained" stroke={activeData.color} strokeWidth={2.8} fill="url(#landingRetained)" />
                       </AreaChart>
                     </ResponsiveContainer>
@@ -720,7 +765,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                   <p className="leading-relaxed">
                     <strong className="text-charcoal-900 font-semibold">Active Insight: </strong>
                     {activeData
-                      ? `${activeData.description} Compare how reducing protocol burden impacts modeled retention over ${baselineNsclc?.study_duration_weeks ?? 52} weeks.`
+                      ? `${activeData.description} Compare how reducing protocol burden impacts modeled retention ${baselineNsclc?.study_duration_weeks != null ? `over ${baselineNsclc.study_duration_weeks} weeks` : 'across follow-up'}.`
                       : 'Select any simulation scenario above to inspect live DuckDB eligibility yield and modeled retention.'}
                   </p>
                 </div>
@@ -795,15 +840,29 @@ export const LandingPage: FC<LandingPageProps> = ({
                 {/* Realistic Document Card Mockup */}
                 <div className="bg-linen-100 rounded-2xl border border-linen-200 p-4 space-y-3 font-mono text-[11px]">
                   <div className="flex items-center justify-between pb-2 border-b border-linen-200 text-charcoal-500">
-                    <span className="font-bold">{baselineNsclc?.protocol_id ?? 'PS-ONC-2026-001'} PROTOCOL</span>
-                    <span className="px-2 py-0.5 rounded-full bg-terracotta-100 text-terracotta-700 font-bold text-[10px]">
-                      LIVE OCR EXTRACT
+                    <span className="font-bold">
+                      {baselineNsclc?.protocol_id ? `${baselineNsclc.protocol_id} PROTOCOL` : 'PROTOCOL CLAUSE PREVIEW'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                        baselineNsclc
+                          ? 'bg-terracotta-100 text-terracotta-700'
+                          : overviewError
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-linen-200 text-charcoal-600'
+                      }`}
+                    >
+                      {baselineNsclc
+                        ? 'LIVE BACKEND SNAPSHOT'
+                        : overviewError
+                          ? 'SAMPLE PREVIEW (OFFLINE)'
+                          : 'LOADING TELEMETRY…'}
                     </span>
                   </div>
                   
                   {/* Clickable Highlight Chips */}
                   <p className="font-serif text-xs text-charcoal-800 leading-relaxed">
-                    "Subjects must meet all inclusion criteria. Patients with{' '}
+                    "Subjects must meet all inclusion criteria. Patients failing the{' '}
                     <button
                       onClick={() => setSelectedClause('egfr')}
                       className={`px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer transition-colors ${
@@ -812,7 +871,9 @@ export const LandingPage: FC<LandingPageProps> = ({
                           : 'bg-terracotta-100 text-terracotta-800 hover:bg-terracotta-200'
                       }`}
                     >
-                      {baselineNsclc?.clause_diagnostics.egfr.threshold ?? 'eGFR < 60 mL/min'}
+                      {baselineNsclc
+                        ? baselineNsclc.clause_diagnostics?.egfr?.threshold?.trim() || 'Renal Threshold Unavailable'
+                        : 'Sample Renal Gate'}
                     </button>{' '}
                     or{' '}
                     <button
@@ -823,9 +884,11 @@ export const LandingPage: FC<LandingPageProps> = ({
                           : 'bg-terracotta-100 text-terracotta-800 hover:bg-terracotta-200'
                       }`}
                     >
-                      {baselineNsclc?.clause_diagnostics.ecog.threshold ?? 'ECOG > 1'}
+                      {baselineNsclc
+                        ? baselineNsclc.clause_diagnostics?.ecog?.threshold?.trim() || 'ECOG Filter Unavailable'
+                        : 'Sample ECOG Filter'}
                     </button>{' '}
-                    shall be excluded. A mandatory{' '}
+                    criteria shall be excluded. A mandatory{' '}
                     <button
                       onClick={() => setSelectedClause('biopsy')}
                       className={`px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer transition-colors ${
@@ -834,7 +897,9 @@ export const LandingPage: FC<LandingPageProps> = ({
                           : 'bg-terracotta-100 text-terracotta-800 hover:bg-terracotta-200'
                       }`}
                     >
-                      {baselineNsclc ? `Core Biopsy at Wk ${baselineNsclc.clause_diagnostics.biopsy.peak_week}` : 'Core Biopsy at Peak Visit'}
+                      {baselineNsclc?.clause_diagnostics?.biopsy?.peak_week != null
+                        ? `Core Biopsy at Wk ${baselineNsclc.clause_diagnostics.biopsy.peak_week}`
+                        : 'On-Treatment Biopsy'}
                     </button>{' '}
                     is required."
                   </p>
@@ -844,40 +909,46 @@ export const LandingPage: FC<LandingPageProps> = ({
                     <div className="flex items-center justify-between font-bold text-terracotta-700">
                       <span>
                         {selectedClause === 'egfr' &&
-                          `⚠️ ${baselineNsclc?.clause_diagnostics.egfr.threshold ?? 'eGFR < 60 mL/min'} Exclusion`}
+                          (baselineNsclc
+                            ? `⚠️ ${baselineNsclc.clause_diagnostics?.egfr?.threshold?.trim() || 'Renal Criterion Missing'} Exclusion`
+                            : 'Sample Renal Criterion (Backend Required)')}
                         {selectedClause === 'ecog' &&
-                          `⚠️ ${baselineNsclc?.clause_diagnostics.ecog.threshold ?? 'ECOG > 1'} Performance Filter`}
+                          (baselineNsclc
+                            ? `⚠️ ${baselineNsclc.clause_diagnostics?.ecog?.threshold?.trim() || 'ECOG Criterion Missing'} Performance Filter`
+                            : 'Sample Performance Criterion (Backend Required)')}
                         {selectedClause === 'biopsy' &&
-                          `⚠️ Week ${baselineNsclc?.clause_diagnostics.biopsy.peak_week ?? 12} Invasive Biopsy`}
+                          (baselineNsclc?.clause_diagnostics?.biopsy?.peak_week != null
+                            ? `⚠️ Week ${baselineNsclc.clause_diagnostics.biopsy.peak_week} Invasive Biopsy`
+                            : 'Sample Procedural Burden (Backend Required)')}
                       </span>
                       <span>
                         {selectedClause === 'egfr' &&
-                          (baselineNsclc
+                          (baselineNsclc?.clause_diagnostics?.egfr?.recoverable_candidates != null
                             ? `+${baselineNsclc.clause_diagnostics.egfr.recoverable_candidates} Recoverable`
-                            : '…')}
+                            : '—')}
                         {selectedClause === 'ecog' &&
-                          (baselineNsclc
+                          (baselineNsclc?.clause_diagnostics?.ecog?.recoverable_candidates != null
                             ? `+${baselineNsclc.clause_diagnostics.ecog.recoverable_candidates} Recoverable`
-                            : '…')}
+                            : '—')}
                         {selectedClause === 'biopsy' &&
-                          (baselineNsclc
+                          (baselineNsclc?.clause_diagnostics?.biopsy?.pbi_reduction_if_optional != null
                             ? `-${baselineNsclc.clause_diagnostics.biopsy.pbi_reduction_if_optional} PBI Impact`
-                            : '…')}
+                            : '—')}
                       </span>
                     </div>
                     <p className="text-charcoal-500 font-sans">
                       {selectedClause === 'egfr' &&
-                        (baselineNsclc
+                        (baselineNsclc?.clause_diagnostics?.egfr?.threshold
                           ? `Lowering renal gate by 10 mL/min expands eligible NSCLC count from ${baselineNsclc.eligible_count.toLocaleString()} to ${baselineNsclc.clause_diagnostics.egfr.relaxed_eligible_count.toLocaleString()} in DuckDB.`
-                          : 'Queries live DuckDB renal cutoffs across the loaded oncology cohort.')}
+                          : 'Connect to live backend telemetry to compute DuckDB renal threshold impact.')}
                       {selectedClause === 'ecog' &&
-                        (baselineNsclc
+                        (baselineNsclc?.clause_diagnostics?.ecog?.threshold
                           ? `Allowing next ECOG tier expands eligible NSCLC count from ${baselineNsclc.eligible_count.toLocaleString()} to ${baselineNsclc.clause_diagnostics.ecog.relaxed_eligible_count.toLocaleString()}.`
-                          : 'Evaluates ECOG performance sensitivity against live patient profiles.')}
+                          : 'Connect to live backend telemetry to evaluate ECOG sensitivity.')}
                       {selectedClause === 'biopsy' &&
-                        (baselineNsclc
+                        (baselineNsclc?.clause_diagnostics?.biopsy?.hours_saved_if_hybrid != null
                           ? `Replacing mandatory on-treatment biopsy with ctDNA + hybrid labs saves ${baselineNsclc.clause_diagnostics.biopsy.hours_saved_if_hybrid} clinic hours.`
-                          : 'Models burden and dropout hazard spikes across scheduled study weeks.')}
+                          : 'Connect to live backend telemetry to model procedural burden impact.')}
                     </p>
                   </div>
                 </div>
@@ -1043,7 +1114,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                       {baselineNsclc ? `Screen Failure: ${baselineNsclc.screen_failure_rate}%` : 'Screen Failure: —'}
                     </span>
                     <span className="font-bold text-terracotta-600">
-                      {baselineNsclc
+                      {baselineNsclc?.clause_diagnostics?.egfr?.threshold
                         ? `${baselineNsclc.clause_diagnostics.egfr.threshold} (+${baselineNsclc.clause_diagnostics.egfr.recoverable_candidates})`
                         : 'Live SQL Sensitivity'}
                     </span>
@@ -1553,7 +1624,12 @@ export const LandingPage: FC<LandingPageProps> = ({
           11. INTERACTIVE VISUAL WALKTHROUGH & TESTING GUIDE MODAL
          ───────────────────────────────────────────────────────────── */}
       {isTourOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md animate-in fade-in duration-200">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="ProtocolShield Visual Walkthrough and Testing Guide"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
+        >
           <div className="bg-charcoal-900 text-white rounded-3xl border border-white/20 max-w-5xl w-full p-4 sm:p-6 shadow-2xl relative space-y-4 max-h-[94vh] flex flex-col justify-between overflow-y-auto">
             
             {/* Modal Header */}
@@ -1677,68 +1753,84 @@ export const LandingPage: FC<LandingPageProps> = ({
                       </div>
 
                       <div className="space-y-1.5">
-                        <span className="text-[11px] font-mono text-slate-400 block">OR SELECT A PRE-LOADED CLINICAL PROTOCOL TEMPLATE:</span>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          {(overview?.template_summaries && overview.template_summaries.length > 0
-                            ? overview.template_summaries
-                            : [
-                                { type: 'nsclc', label: 'Phase III · NSCLC', short_name: 'Anti-PD-1 + Chemotherapy', extracted_page_count: null, visit_count: null, study_duration_weeks: null },
-                                { type: 'tnbc', label: 'Phase II · TNBC', short_name: 'ADC + IO Combination', extracted_page_count: null, visit_count: null, study_duration_weeks: null },
-                                { type: 'myeloma', label: 'Phase III · Myeloma', short_name: 'BCMA Bispecific Antibody', extracted_page_count: null, visit_count: null, study_duration_weeks: null },
-                              ]
-                          ).map((tpl, idx) => {
-                            const isPrimary = idx === 0;
-                            const badgeColor =
-                              tpl.type === 'nsclc'
-                                ? 'bg-terracotta-500/20 text-terracotta-300'
-                                : tpl.type === 'tnbc'
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-indigo-500/20 text-indigo-300';
-                            const cardBorder = isPrimary ? 'border-terracotta-500/50' : 'border-white/10 opacity-85';
-                            return (
-                              <div key={tpl.type} className={`bg-charcoal-900 border ${cardBorder} p-2.5 rounded-lg text-left space-y-1`}>
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="text-xs font-bold text-white flex items-center space-x-1">
-                                    {tpl.type === 'nsclc' ? (
-                                      <Zap className="h-3 w-3 text-terracotta-400 shrink-0" />
-                                    ) : tpl.type === 'tnbc' ? (
-                                      <FlaskConical className="h-3 w-3 text-emerald-400 shrink-0" />
-                                    ) : (
-                                      <Dna className="h-3 w-3 text-indigo-400 shrink-0" />
-                                    )}
-                                    <span>{tpl.label.replace(' · ', ' ')}</span>
-                                  </span>
-                                  {tpl.extracted_page_count != null && (
-                                    <span className={`text-[9px] font-mono px-1 rounded ${badgeColor}`}>
-                                      {tpl.extracted_page_count} pgs
+                        <span className="text-[11px] font-mono text-slate-400 block">PRE-LOADED CLINICAL PROTOCOL TEMPLATES (BACKEND TELEMETRY):</span>
+                        {overviewLoading ? (
+                          <div className="bg-charcoal-900 border border-white/10 p-3 rounded-lg text-[11px] font-mono text-slate-300">
+                            Loading built-in protocol templates from backend…
+                          </div>
+                        ) : overview?.template_summaries && overview.template_summaries.length > 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            {overview.template_summaries.map((tpl, idx) => {
+                              const isPrimary = idx === 0;
+                              const badgeColor =
+                                tpl.type === 'nsclc'
+                                  ? 'bg-terracotta-500/20 text-terracotta-300'
+                                  : tpl.type === 'tnbc'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-indigo-500/20 text-indigo-300';
+                              const cardBorder = isPrimary ? 'border-terracotta-500/50' : 'border-white/10 opacity-85';
+                              return (
+                                <div key={tpl.type} className={`bg-charcoal-900 border ${cardBorder} p-2.5 rounded-lg text-left space-y-1`}>
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-xs font-bold text-white flex items-center space-x-1">
+                                      {tpl.type === 'nsclc' ? (
+                                        <Zap className="h-3 w-3 text-terracotta-400 shrink-0" />
+                                      ) : tpl.type === 'tnbc' ? (
+                                        <FlaskConical className="h-3 w-3 text-emerald-400 shrink-0" />
+                                      ) : (
+                                        <Dna className="h-3 w-3 text-indigo-400 shrink-0" />
+                                      )}
+                                      <span>{tpl.label.replace(' · ', ' ')}</span>
                                     </span>
-                                  )}
+                                    {tpl.extracted_page_count != null && (
+                                      <span className={`text-[9px] font-mono px-1 rounded ${badgeColor}`}>
+                                        {tpl.extracted_page_count} pgs
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[10px] text-slate-300">
+                                    {tpl.visit_count != null && tpl.study_duration_weeks != null
+                                      ? `${tpl.short_name} • ${tpl.visit_count} Visits • ${tpl.study_duration_weeks} Wks`
+                                      : tpl.short_name}
+                                  </p>
                                 </div>
-                                <p className="text-[10px] text-slate-300">
-                                  {tpl.visit_count != null && tpl.study_duration_weeks != null
-                                    ? `${tpl.short_name} • ${tpl.visit_count} Visits • ${tpl.study_duration_weeks} Wks`
-                                    : tpl.short_name}
-                                </p>
-                              </div>
-                            );
-                          })}
-                        </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="bg-amber-950/30 border border-amber-500/30 p-3 rounded-lg text-[11px] font-mono text-amber-200 flex items-center justify-between gap-2">
+                            <span>
+                              {overviewError
+                                ? 'Template metadata unavailable while backend telemetry is offline.'
+                                : 'No template summaries returned by backend overview.'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleRetryOverview}
+                              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold shrink-0 cursor-pointer"
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div className="bg-charcoal-900/90 border border-emerald-500/30 p-2.5 rounded-xl font-mono text-[11px] text-slate-300 space-y-1">
                         <p className="text-emerald-400 font-bold">
-                          ✓ Reference Template Snapshot ({baselineNsclc?.protocol_id ?? 'PS-ONC-2026-001'}):
+                          {baselineNsclc
+                            ? `✓ Live Baseline Template Snapshot (${baselineNsclc.protocol_id}):`
+                            : 'Template Snapshot Unavailable (Awaiting Backend Telemetry)'}
                         </p>
                         <p>
-                          • {baselineNsclc ? `${baselineNsclc.total_visits} Scheduled Visits • ${baselineNsclc.total_clinic_hours} Clinic Hours` : 'Schedule of Assessments mapped across study visits'}
+                          • {baselineNsclc ? `${baselineNsclc.total_visits} Scheduled Visits • ${baselineNsclc.total_clinic_hours} Clinic Hours` : 'Scheduled visits & hours populate from live backend'}
                         </p>
                         <p>
                           • {baselineNsclc ? `${baselineNsclc.eligible_count.toLocaleString()} of ${baselineNsclc.total_population.toLocaleString()} cohort candidates currently match baseline criteria` : 'Deterministic eligibility criteria evaluated in DuckDB'}
                         </p>
                         <p className="text-amber-300">
-                          ⚠️ {baselineNsclc
+                          ⚠️ {baselineNsclc?.clause_diagnostics?.egfr?.threshold
                             ? `Relaxing ${baselineNsclc.clause_diagnostics.egfr.threshold} recovers +${baselineNsclc.clause_diagnostics.egfr.recoverable_candidates} candidates`
-                            : 'Overly-Restrictive Eligibility Clauses Flagged'}
+                            : 'Overly-restrictive clauses evaluated once connected to backend'}
                         </p>
                       </div>
                     </div>
@@ -1837,7 +1929,10 @@ export const LandingPage: FC<LandingPageProps> = ({
                             <div className="flex justify-between text-[11px]">
                               <span>Min eGFR Renal Cutoff:</span>
                               <span className="text-emerald-400 font-bold">
-                                {baselineNsclc?.clause_diagnostics.egfr.relaxed_egfr ?? 50} mL/min (Was {baselineNsclc?.clause_diagnostics.egfr.min_egfr ?? 60})
+                                {baselineNsclc?.clause_diagnostics?.egfr?.relaxed_egfr != null &&
+                                baselineNsclc?.clause_diagnostics?.egfr?.min_egfr != null
+                                  ? `${baselineNsclc.clause_diagnostics.egfr.relaxed_egfr} mL/min (Was ${baselineNsclc.clause_diagnostics.egfr.min_egfr})`
+                                  : 'Calibrated in Studio'}
                               </span>
                             </div>
                             <div className="h-1.5 w-full bg-white/10 rounded-full mt-1 overflow-hidden">
@@ -1909,8 +2004,8 @@ export const LandingPage: FC<LandingPageProps> = ({
                         {/* Clinical Profile Input Form Mockup */}
                         <div className="bg-charcoal-900 p-3 rounded-xl border border-white/10 space-y-2 font-mono text-xs">
                           <div className="flex justify-between items-center pb-1 border-b border-white/10">
-                            <span className="text-slate-300 font-bold text-[11px]">ILLUSTRATIVE PATIENT PROFILE</span>
-                            <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30">EXAMPLE SCENARIO</span>
+                            <span className="text-slate-300 font-bold text-[11px]">SAMPLE WALKTHROUGH PROFILE</span>
+                            <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30">SAMPLE EXAMPLE ONLY</span>
                           </div>
                           <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-300">
                             <div>Age: <span className="text-white font-bold">62 yrs</span></div>
@@ -1919,22 +2014,26 @@ export const LandingPage: FC<LandingPageProps> = ({
                             <div>eGFR: <span className="text-white font-bold">52 mL/min</span></div>
                           </div>
                           <p className="text-[10px] text-slate-400 pt-1">
-                            Omitted labs remain unknown and evaluate safely without false positives.
+                            Static UI walkthrough example (not a real patient). Omitted labs remain unknown safely.
                           </p>
                         </div>
 
                         {/* Screening Match Result Card */}
                         <div className="bg-charcoal-900 p-3 rounded-xl border border-emerald-500/40 space-y-1.5 font-mono text-xs">
                           <div className="flex justify-between items-center">
-                            <span className="text-white font-bold text-[11px]">{baselineNsclc?.protocol_id ?? 'PS-ONC-2026-001'}</span>
+                            <span className="text-white font-bold text-[11px]">{baselineNsclc?.protocol_id ?? 'Target Protocol'}</span>
                             <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full font-bold">
-                              ✓ Preliminary Match
+                              ✓ Sample Match Output
                             </span>
                           </div>
-                          <p className="text-[10px] text-slate-300">{baselineNsclc?.title ?? 'Phase III Non-Small Cell Lung Cancer'}</p>
+                          <p className="text-[10px] text-slate-300">{baselineNsclc?.title ?? 'Evaluated against loaded study criteria'}</p>
                           <div className="space-y-0.5 text-[10px] text-slate-300 pt-1 border-t border-white/10">
-                            <p className="text-emerald-400">✓ Age ≥ 18 & Stage IV Matches</p>
-                            <p className="text-emerald-400">✓ eGFR ≥ {baselineNsclc?.clause_diagnostics.egfr.relaxed_egfr ?? 50} Passes Amended Protocol</p>
+                            <p className="text-emerald-400">✓ Age ≥ 18 & Stage IV Checked</p>
+                            <p className="text-emerald-400">
+                              {baselineNsclc?.clause_diagnostics?.egfr?.relaxed_egfr != null
+                                ? `✓ Sample eGFR passes relaxed ≥ ${baselineNsclc.clause_diagnostics.egfr.relaxed_egfr} gate`
+                                : '✓ Criterion-by-criterion renal gate evaluation'}
+                            </p>
                             <p className="text-emerald-400">✓ No Active Brain Metastases</p>
                           </div>
                         </div>
@@ -1987,16 +2086,16 @@ export const LandingPage: FC<LandingPageProps> = ({
                       <>
                         <p><strong className="text-white">1. Schedule of Assessments:</strong> Open the <strong>"Schedule of Assessments"</strong> tab to review the extracted visit-by-procedure matrix.</p>
                         <p><strong className="text-white">2. Burden &amp; Equity:</strong> Click the <strong>"Burden &amp; Equity"</strong> tab to view Tufts CSDD scoring for dwell, invasiveness, and cognitive friction.</p>
-                        <p><strong className="text-white">3. Spot Friction Spikes:</strong> Review peak burden at Wk {baselineNsclc?.clause_diagnostics.biopsy.peak_week ?? 12} (mandatory repeat biopsy) driving dropout risk.</p>
+                        <p><strong className="text-white">3. Spot Friction Spikes:</strong> Review peak burden at {baselineNsclc?.clause_diagnostics?.biopsy?.peak_week != null ? `Wk ${baselineNsclc.clause_diagnostics.biopsy.peak_week} (mandatory repeat biopsy)` : 'the peak biopsy visit'} driving dropout risk.</p>
                       </>
                     )}
 
                     {tourStep === 3 && (
                       <>
                         <p><strong className="text-white">1. Sensitivity Sandbox:</strong> In Studio, open the <strong>"Sensitivity Sandbox"</strong> tab.</p>
-                        <p><strong className="text-white">2. Relax eGFR Cutoff:</strong> Move the Min eGFR slider to {baselineNsclc?.clause_diagnostics.egfr.relaxed_egfr ?? 50} mL/min to inspect candidate recovery ({scenarios ? `+${scenarios.scenarioA.patientsGained} patients` : 'live count in DuckDB'}).</p>
+                        <p><strong className="text-white">2. Relax eGFR Cutoff:</strong> Move the Min eGFR slider to {baselineNsclc?.clause_diagnostics?.egfr?.relaxed_egfr != null ? `${baselineNsclc.clause_diagnostics.egfr.relaxed_egfr} mL/min` : 'a relaxed threshold'} to inspect candidate recovery ({scenarios ? `+${scenarios.scenarioA.patientsGained} patients` : 'live count in DuckDB'}).</p>
                         <p><strong className="text-white">3. Add Telehealth:</strong> Increase Telehealth Substitution to model decentralized clinical follow-ups.</p>
-                        <p><strong className="text-white">4. Compare Curves:</strong> Watch {baselineNsclc?.study_duration_weeks ?? 52}-week retention shift from {scenarios ? `${scenarios.baseline.retentionAt52}% to ${scenarios.scenarioB.retentionAt52}%` : 'baseline to optimized'} in real time.</p>
+                        <p><strong className="text-white">4. Compare Curves:</strong> Watch {baselineNsclc?.study_duration_weeks != null ? `${baselineNsclc.study_duration_weeks}-week` : 'study-horizon'} retention shift from {scenarios ? `${scenarios.baseline.retentionAt52}% to ${scenarios.scenarioB.retentionAt52}%` : 'baseline to optimized'} in real time.</p>
                       </>
                     )}
 

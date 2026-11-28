@@ -173,6 +173,9 @@ def test_pdf_parser_uses_gemini_semantic_extraction_when_non_tabular(monkeypatch
     assert parsed.extraction_status == "gemini_structured"
     assert len(parsed.visits) == 3
     assert parsed.eligibility.structured_filters["min_egfr"] == 50.0
+    egfr_crit = next(c for c in parsed.eligibility.criteria if c.criterion_id == "CRIT-EGFR")
+    assert egfr_crit.threshold == 50.0
+    assert egfr_crit.validation_status == "AI_EXTRACTED"
     assert "Semantic extraction via Gemini" in (parsed.extraction_notes or "")
 
 
@@ -223,7 +226,7 @@ def test_export_dossier_pdf_endpoint():
     assert len(doc_resp.content) > 1000
 
 
-def test_tnbc_dossier_pdf_sanitizes_unicode_for_helvetica():
+def test_tnbc_dossier_pdf_preserves_unicode_and_ascii_punct():
     import pymupdf as fitz
 
     tnbc_proto = client.get("/api/v1/protocol/sample/tnbc").json()
@@ -245,18 +248,103 @@ def test_tnbc_dossier_pdf_sanitizes_unicode_for_helvetica():
     assert resp.status_code == 200
 
     pdf_doc = fitz.open(stream=resp.content, filetype="pdf")
+    extracted = "\n".join(page.get_text() for page in pdf_doc).replace("\u00a0", " ")
+    pdf_doc.close()
+
+    assert "\u00b7" not in extracted
+    assert "Screening \u2014 Baseline" in extracted
+    assert "Study ID: PS-ONC-2026-002" in extracted
+    assert "(DOCTOR)" in extracted
+    assert "Subscores -> Temporal:" in extracted
+
+
+def test_dossier_pdf_preserves_clinical_unicode_pagination_and_empty_optionals():
+    import copy
+    import pymupdf as fitz
+
+    doc_tok = client.post(
+        "/api/v1/auth/signin",
+        json={"email": "elena.vance@novartis.com", "password": "Novartis2026!"},
+    ).json()["token"]
+
+    proto = copy.deepcopy(client.get("/api/v1/protocol/sample").json())
+    proto["nct_id"] = None
+    proto["title"] = (
+        "Phase III α/β Biomarker Trial (eGFR ≥ 50 mL/min/1.73m², ECOG ≤ 1, 37.2°C ± 0.5°C, "
+        "100 μL μg/mL, O₂ saturation, 🧪 unsupported-glyph-check) — "
+        + "Long narrative feasibility protocol detail. " * 22
+    )
+    proto["burden"]["clinical_risk_rationale"] = (
+        "Cohort toxicity thresholds: ANC ≥ 1.5×10⁹/L, Temp ≤ 38.0°C ± 0.2°C, "
+        "Greek biomarkers α/β/γ/Δ & subscript H₂O clearance evaluated continuously. "
+        + "Detailed clinical narrative block. " * 45
+    )
+
+    resp = client.post(
+        "/api/v1/protocol/export-dossier",
+        json={
+            "protocol": proto,
+            "funnel_data": None,
+            "total_cohort_size": 10000,
+            "applied_amendment_ids": [],
+        },
+        headers={"Authorization": f"Bearer {doc_tok}"},
+    )
+    assert resp.status_code == 200
+    assert resp.content.startswith(b"%PDF")
+
+    pdf_doc = fitz.open(stream=resp.content, filetype="pdf")
+    assert len(pdf_doc) >= 2
+    extracted = "\n".join(page.get_text() for page in pdf_doc).replace("\u00a0", " ")
+    pdf_doc.close()
+
+    assert "\u00b7" not in extracted
+    assert "Not Assigned" in extracted
+    assert "None applied (baseline protocol)" in extracted
+    assert "PS-ONC-2026-001" in extracted
+    assert "(DOCTOR)" in extracted
+    for sym in ["μ", "≤", "≥", "±", "°", "²", "⁹", "₂", "α", "β", "γ", "Δ", "—"]:
+        assert sym in extracted, f"Missing preserved Unicode symbol: {sym!r}"
+    # Unsupported astral emoji is replaced with '?' rather than corrupting or crashing
+    assert "unsupported-glyph-check" in extracted
+    assert "?" in extracted
+
+
+def test_dossier_pdf_explicit_helvetica_fallback_helper():
+    import types
+    import pymupdf as fitz
+    from app.api.routes_protocol import _render_helvetica_fallback_pdf, get_canonical_tnbc_sample_protocol
+
+    proto = get_canonical_tnbc_sample_protocol()
+    proto.title = "Fallback Check: α/β eGFR ≥ 50 μL ECOG ≤ 1 ± 0.5°C m² H₂O"
+    fake_user = types.SimpleNamespace(name="Dr. Test", role="doctor")
+    pdf_bytes = _render_helvetica_fallback_pdf(
+        fitz=fitz,
+        proto=proto,
+        burden=proto.burden,
+        funnel={},
+        user=fake_user,
+        generated_utc="2026-11-28 00:00 UTC",
+        applied_amendment_ids=[],
+        total_cohort_size=10000,
+    )
+    assert pdf_bytes.startswith(b"%PDF")
+    pdf_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     extracted = "\n".join(page.get_text() for page in pdf_doc)
     pdf_doc.close()
 
     assert "\u00b7" not in extracted
+    assert "alpha/beta" in extracted
+    assert "eGFR >= 50 uL" in extracted
+    assert "ECOG <= 1 +/- 0.5 deg C" in extracted
     assert "Screening -- Baseline" in extracted
-    assert "Subscores -> Temporal:" in extracted
 
 
 def test_protocol_templates_endpoint():
     resp = client.get("/api/v1/protocol/templates")
     assert resp.status_code == 200
     body = resp.json()
+    assert body["source"] == "backend"
     assert body["max_pdf_upload_mb"] == 25
     templates = body["templates"]
     assert [t["type"] for t in templates] == ["nsclc", "tnbc", "myeloma"]
@@ -265,3 +353,82 @@ def test_protocol_templates_endpoint():
     assert by_type["tnbc"]["extracted_page_count"] == 112
     assert by_type["myeloma"]["extracted_page_count"] == 187
     assert by_type["myeloma"]["visit_count"] == 12
+
+
+def test_upload_validates_empty_tiny_oversized_corrupt_and_password_protected_pdfs(monkeypatch):
+    import pymupdf as fitz
+
+    doc_tok = client.post(
+        "/api/v1/auth/signin",
+        json={"email": "elena.vance@novartis.com", "password": "Novartis2026!"},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {doc_tok}"}
+
+    # 1. Empty 0-byte PDF -> 400
+    r_empty = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("empty.pdf", b"", "application/pdf")},
+    )
+    assert r_empty.status_code == 400
+    assert "empty" in r_empty.json()["detail"].lower()
+
+    # 2. Tiny truncated PDF (< 64 bytes) -> 400
+    r_tiny = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("tiny.pdf", b"%PDF-1.4\ntiny", "application/pdf")},
+    )
+    assert r_tiny.status_code == 400
+
+    # 3. Corrupt %PDF stream (>= 64 bytes) -> 422
+    r_corrupt = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("corrupt.pdf", b"%PDF-1.4\n" + b"X" * 200, "application/pdf")},
+    )
+    assert r_corrupt.status_code == 422
+    assert "corrupt or unreadable" in r_corrupt.json()["detail"].lower()
+
+    # 4. Password-protected / encrypted PDF -> 422
+    enc_doc = fitz.open()
+    enc_page = enc_doc.new_page()
+    enc_page.insert_text((50, 50), "Locked clinical trial protocol")
+    enc_bytes = enc_doc.tobytes(
+        encryption=fitz.PDF_ENCRYPT_AES_256,
+        user_pw="secret123",
+        owner_pw="owner123",
+    )
+    enc_doc.close()
+
+    r_enc = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("locked.pdf", enc_bytes, "application/pdf")},
+    )
+    assert r_enc.status_code == 422
+    assert "password-protected" in r_enc.json()["detail"].lower()
+
+    # 5. Valid unlocked PDF upload -> 200 and persisted in DuckDB
+    ok_doc = fitz.open()
+    ok_page = ok_doc.new_page()
+    ok_page.insert_text((50, 50), "Phase II Study of Oncology Therapy (eGFR >= 55 mL/min)")
+    ok_bytes = ok_doc.tobytes()
+    ok_doc.close()
+
+    r_ok = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("valid_phase2.pdf", ok_bytes, "application/pdf")},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["protocol_id"].startswith("PS-EXT-")
+
+    # 6. Oversized upload exceeding ceiling -> 413
+    monkeypatch.setattr("app.api.routes_protocol.MAX_PDF_UPLOAD_BYTES", 256)
+    r_big = client.post(
+        "/api/v1/protocol/upload",
+        headers=headers,
+        files={"file": ("oversized.pdf", ok_bytes, "application/pdf")},
+    )
+    assert r_big.status_code == 413

@@ -235,4 +235,134 @@ describe('LandingPage live public-overview wiring', () => {
     expect(screen.getAllByText(/Schedule of Assessments/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/Burden & Equity/i).length).toBeGreaterThanOrEqual(1);
   });
+
+  it('rejects invalid payload shapes and prevents fabricated clinical fallbacks when offline or on failed retry', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(MOCK_OVERVIEW), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LandingPage onLaunchStudio={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/31\.3 Miles Avg Travel/i)).toBeTruthy();
+    });
+
+    cleanup();
+
+    // Next render: invalid payload shape returned from backend
+    const badFetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ invalid_shape: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    vi.stubGlobal('fetch', badFetchMock);
+
+    render(<LandingPage onLaunchStudio={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Received invalid backend overview payload/i)).toBeTruthy();
+    });
+
+    expect(screen.getByText('SAMPLE PREVIEW (OFFLINE)')).toBeTruthy();
+    expect(screen.queryByText(/eGFR < 60 mL\/min/i)).toBeNull();
+    expect(screen.queryByText(/ECOG > 1/i)).toBeNull();
+
+    // Visual tour Step 1 should not silently display fake fallback templates when offline
+    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
+    expect(screen.getByText(/Template metadata unavailable while backend telemetry is offline/i)).toBeTruthy();
+    expect(screen.queryByText(/148 pgs/i)).toBeNull();
+  });
+
+  it('handles empty template catalog and missing threshold strings safely without inventing numbers', async () => {
+    const partialOverview = {
+      ...MOCK_OVERVIEW,
+      template_summaries: [],
+      baseline_nsclc: {
+        ...MOCK_OVERVIEW.baseline_nsclc,
+        clause_diagnostics: {
+          egfr: { threshold: '', recoverable_candidates: 12, relaxed_eligible_count: 543 },
+          ecog: { threshold: '', recoverable_candidates: 20, relaxed_eligible_count: 551 },
+          biopsy: { peak_week: undefined as unknown as number, pbi_reduction_if_optional: 8.5, hours_saved_if_hybrid: 10.0 },
+        },
+      },
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(partialOverview), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LandingPage onLaunchStudio={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Renal Threshold Unavailable')).toBeTruthy();
+      expect(screen.getByText('ECOG Filter Unavailable')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
+    expect(screen.getByText(/No template summaries returned by backend overview/i)).toBeTruthy();
+  });
+
+  it('ignores stale out-of-order responses and clears outdated telemetry when Retry fails', async () => {
+    let resolveFirst!: (val: Response) => void;
+    const firstPromise = new Promise<Response>((res) => {
+      resolveFirst = res;
+    });
+
+    const validNoTemplates = {
+      ...MOCK_OVERVIEW,
+      template_summaries: [],
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Temporary error' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(validNoTemplates), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<LandingPage onLaunchStudio={() => {}} />);
+
+    // First response arrives as validNoTemplates when we trigger retry after initial failure OR simulate valid -> fail:
+    resolveFirst(
+      new Response(JSON.stringify(validNoTemplates), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/31\.3 Miles Avg Travel/i)).toBeTruthy();
+    });
+
+    // Open Visual Tour Step 1 (empty template_summaries exposes Retry button)
+    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Retry$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Live backend telemetry offline: Temporary error/i)).toBeTruthy();
+    });
+    // Outdated telemetry cleared after failed Retry
+    expect(screen.queryByText(/31\.3 Miles Avg Travel/i)).toBeNull();
+  });
 });

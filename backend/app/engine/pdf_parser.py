@@ -508,6 +508,38 @@ class ProtocolPDFParser:
                         structured_filters["max_age"] = ai_data["max_age"]
                     if ai_data.get("allow_stable_brain_mets") is not None:
                         structured_filters["allow_stable_brain_mets"] = ai_data["allow_stable_brain_mets"]
+
+                    # Keep displayable StructuredCriterion records synchronized with Gemini updates
+                    updated_min_age = structured_filters.get("min_age", min_age)
+                    updated_max_age = structured_filters.get("max_age", max_age)
+                    updated_max_ecog = structured_filters.get("max_ecog", max_ecog)
+                    updated_min_egfr = structured_filters.get("min_egfr", min_egfr)
+                    updated_allow_stable = structured_filters.get("allow_stable_brain_mets", not blanket_cns_exclusion)
+                    for crit in structured_criteria:
+                        if crit.criterion_id == "CRIT-AGE" and (ai_data.get("min_age") is not None or ai_data.get("max_age") is not None):
+                            crit.threshold = updated_min_age
+                            crit.description = f"Age >= {updated_min_age}" + (f" and <= {updated_max_age}" if updated_max_age else "") + " years"
+                            crit.extraction_confidence = 0.85
+                            crit.validation_status = "AI_EXTRACTED"
+                        elif crit.criterion_id == "CRIT-ECOG" and ai_data.get("max_ecog") is not None:
+                            crit.threshold = updated_max_ecog
+                            crit.description = f"ECOG Performance Status <= {updated_max_ecog}"
+                            crit.extraction_confidence = 0.85
+                            crit.validation_status = "AI_EXTRACTED"
+                        elif crit.criterion_id == "CRIT-EGFR" and ai_data.get("min_egfr") is not None:
+                            crit.threshold = updated_min_egfr
+                            crit.description = f"Renal clearance eGFR >= {int(updated_min_egfr)} mL/min"
+                            crit.extraction_confidence = 0.85
+                            crit.validation_status = "AI_EXTRACTED"
+                        elif crit.criterion_id == "CRIT-CNS" and ai_data.get("allow_stable_brain_mets") is not None:
+                            crit.description = (
+                                "Untreated/active CNS metastases excluded (stable treated permitted)"
+                                if updated_allow_stable
+                                else "No active or stable CNS metastases"
+                            )
+                            crit.extraction_confidence = 0.85
+                            crit.validation_status = "AI_EXTRACTED"
+
                     extraction_status = "gemini_structured"
                     ai_notes = (
                         f"Semantic extraction via Gemini ({ai_data.get('_used_model', 'gemini')}) parsed "
@@ -852,8 +884,10 @@ class ProtocolPDFParser:
         """
         try:
             from app.engine.assistant_engine import (
+                GeminiProviderError,
                 _build_genai_client,
                 _generate_with_model_fallback,
+                get_gemini_model_candidates,
                 is_gemini_configured,
             )
             if not is_gemini_configured():
@@ -861,7 +895,6 @@ class ProtocolPDFParser:
 
             from google import genai
             from google.genai import types
-            from app.core.config import settings
         except Exception:
             return None
 
@@ -892,7 +925,7 @@ class ProtocolPDFParser:
 
         try:
             client = _build_genai_client(genai, types)
-            primary_model = (settings.GEMINI_MODEL or "gemini-3.5-flash").strip()
+            primary_model = get_gemini_model_candidates()[0]
             response, used_model = _generate_with_model_fallback(
                 client,
                 primary_model=primary_model,
@@ -974,6 +1007,12 @@ class ProtocolPDFParser:
                 "allow_stable_brain_mets": payload.get("allow_stable_brain_mets") if isinstance(payload.get("allow_stable_brain_mets"), bool) else None,
                 "visits": parsed_visits,
             }
+        except GeminiProviderError as exc:
+            logger.info("Gemini semantic PDF extraction unavailable (category=%s); using deterministic fallback.", exc.category)
+            return None
+        except (ValueError, TypeError) as exc:
+            logger.info("Gemini semantic PDF extraction returned malformed payload (%s); using deterministic fallback.", type(exc).__name__)
+            return None
         except Exception as exc:
             logger.info("Gemini semantic PDF extraction unavailable (%s); using deterministic fallback.", type(exc).__name__)
             return None

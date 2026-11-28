@@ -1,6 +1,8 @@
 """
 ProtocolShield Protocol Management & Burden Analysis API Routes
 """
+import html
+import io
 import json
 import logging
 import re
@@ -419,6 +421,7 @@ def get_protocol_template_summaries() -> list[dict[str, Any]]:
 async def list_protocol_templates():
     """Returns metadata and upload constraints for built-in protocol templates."""
     return {
+        "source": "backend",
         "max_pdf_upload_mb": MAX_PDF_UPLOAD_BYTES // (1024 * 1024),
         "templates": get_protocol_template_summaries(),
     }
@@ -473,20 +476,58 @@ async def upload_protocol_pdf(
                 status_code=413,
                 detail="Uploaded PDF exceeds the maximum allowed size of 25 MB."
             )
-        if len(file_bytes) < 1024:
-            raise HTTPException(status_code=400, detail="Uploaded file appears to be empty or corrupt.")
+        if len(file_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded PDF file is empty (0 bytes).")
+        if len(file_bytes) < 64:
+            raise HTTPException(status_code=400, detail="Uploaded file appears to be too small or corrupt.")
         if not file_bytes.lstrip().startswith(b"%PDF"):
             raise HTTPException(
                 status_code=400,
                 detail="Uploaded file is not a valid PDF document (missing %PDF header)."
             )
 
+        # Validate PDF integrity & detect password protection before ingestion
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            try:
+                import fitz  # type: ignore
+            except ImportError:
+                fitz = None
+
+        if fitz is not None:
+            pdf_check_doc = None
+            try:
+                pdf_check_doc = fitz.open(stream=file_bytes, filetype="pdf")
+                if getattr(pdf_check_doc, "needs_pass", False):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Uploaded PDF is password-protected or encrypted. Please upload an unlocked PDF."
+                    )
+                if len(pdf_check_doc) == 0:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Uploaded PDF contains zero readable pages."
+                    )
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Uploaded PDF file is corrupt or unreadable and could not be opened."
+                )
+            finally:
+                if pdf_check_doc is not None:
+                    try:
+                        pdf_check_doc.close()
+                    except Exception:
+                        pass
+
         parser = ProtocolPDFParser()
         protocol = parser.parse(file_bytes, file.filename)
 
-        # Persist extracted protocol to DuckDB uploaded_protocols table
-        conn = db_client.get_connection()
-        try:
+        # Atomically persist extracted protocol to DuckDB uploaded_protocols table
+        with db_client.transaction() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO uploaded_protocols (protocol_id, data_json, uploaded_by, uploaded_at)
@@ -494,8 +535,6 @@ async def upload_protocol_pdf(
                 """,
                 (protocol.protocol_id, protocol.model_dump_json(), _user.email)
             )
-        finally:
-            conn.close()
 
         try:
             from app.api.routes_audit import record_audit_event
@@ -568,16 +607,27 @@ class ProtocolDossierExportRequest(BaseModel):
 
 
 _PDF_TEXT_REPLACEMENTS = (
-    ("\u2014", "--"),   # em dash
-    ("\u2013", "-"),    # en dash
-    ("\u2265", ">="),   # >=
-    ("\u2264", "<="),   # <=
-    ("\u2192", "->"),   # right arrow
-    ("\u2022", "*"),    # bullet
-    ("\u00b5", "u"),    # micro sign
-    ("\u03bc", "u"),    # Greek lowercase mu
-    ("\u00b2", "2"),    # superscript 2
-    ("\u00b1", "+/-"),  # plus-minus
+    ("\u2014", "--"),     # em dash
+    ("\u2013", "-"),      # en dash
+    ("\u2265", ">="),     # >=
+    ("\u2264", "<="),     # <=
+    ("\u2192", "->"),     # right arrow
+    ("\u2022", "*"),      # bullet
+    ("\u00b5", "u"),      # micro sign
+    ("\u03bc", "u"),      # Greek lowercase mu
+    ("\u00b2", "2"),      # superscript 2
+    ("\u00b3", "3"),      # superscript 3
+    ("\u2079", "9"),      # superscript 9
+    ("\u2080", "0"),      # subscript 0
+    ("\u2081", "1"),      # subscript 1
+    ("\u2082", "2"),      # subscript 2
+    ("\u2083", "3"),      # subscript 3
+    ("\u00b1", "+/-"),    # plus-minus
+    ("\u00b0", " deg "),  # degree sign
+    ("\u03b1", "alpha"),  # Greek alpha
+    ("\u03b2", "beta"),   # Greek beta
+    ("\u03b3", "gamma"),  # Greek gamma
+    ("\u0394", "Delta"),  # Greek capital Delta
     ("\u2018", "'"),
     ("\u2019", "'"),
     ("\u201c", '"'),
@@ -586,34 +636,41 @@ _PDF_TEXT_REPLACEMENTS = (
 )
 
 
+def _normalize_unicode_pdf_text(value: Any) -> str:
+    """
+    Preserves clinical Unicode characters (Greek letters, μ, ≤, ≥, ±, °, subscripts/superscripts)
+    for PyMuPDF Story rendering, while replacing control/astral emoji characters cleanly with '?'.
+    """
+    raw = str(value if value is not None else "").replace("\u00a0", " ")
+    out: list[str] = []
+    for ch in raw:
+        code = ord(ch)
+        if ch in ("\n", "\r", "\t") or (0x20 <= code <= 0xFFFF):
+            out.append(ch)
+        else:
+            out.append("?")
+    return "".join(out)
+
+
 def _pdf_safe_text(value: Any) -> str:
-    """Normalize Unicode punctuation/symbols so Type1 Helvetica never renders middots."""
+    """Explicitly documented lossy fallback for built-in Type1 Helvetica when Story HTML layout is unavailable."""
     cleaned = str(value if value is not None else "")
     for src, dst in _PDF_TEXT_REPLACEMENTS:
         cleaned = cleaned.replace(src, dst)
     return cleaned.encode("latin-1", errors="replace").decode("latin-1")
 
 
-@router.post("/export-dossier")
-async def export_protocol_dossier_pdf(
-    payload: ProtocolDossierExportRequest,
-    user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
-):
-    """Generates and returns a binary PDF Feasibility & Attrition Dossier using PyMuPDF. Requires doctor or admin role."""
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        try:
-            import fitz  # type: ignore
-        except ImportError:
-            raise HTTPException(status_code=503, detail="PDF generator (PyMuPDF) is unavailable on this server.")
-
-    proto = payload.protocol
-    burden = proto.burden or burden_engine.calculate_protocol_burden(
-        proto.visits, study_duration_weeks=proto.study_duration_weeks
-    )
-    funnel = payload.funnel_data or {}
-
+def _render_helvetica_fallback_pdf(
+    fitz: Any,
+    proto: ClinicalTrialProtocol,
+    burden: PatientBurdenBreakdown,
+    funnel: dict[str, Any],
+    user: AuthenticatedUser,
+    generated_utc: str,
+    applied_amendment_ids: list[str],
+    total_cohort_size: int,
+) -> bytes:
+    """Renders PDF dossier using Type1 Helvetica when Story API is unavailable."""
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
     y = 48.0
@@ -642,23 +699,18 @@ async def export_protocol_dossier_pdf(
                 page.insert_text((indent, y), seg, fontsize=fontsize, fontname="helv", color=color)
                 y += 13.5
 
-    # Executive Banner Header
     page.draw_rect(fitz.Rect(0, 0, 595, 86), color=None, fill=(0.11, 0.12, 0.13))
     page.insert_text((44, 34), "PROTOCOLSHIELD FEASIBILITY & ATTRITION DOSSIER", fontsize=13, fontname="helv", color=(1, 1, 1))
     page.insert_text(
         (44, 54),
-        _pdf_safe_text(
-            f"Study ID: {proto.protocol_id}   |   Phase: {proto.phase}   |   Duration: {proto.study_duration_weeks} Weeks"
-        ),
+        _pdf_safe_text(f"Study ID: {proto.protocol_id}   |   Phase: {proto.phase}   |   Duration: {proto.study_duration_weeks} Weeks"),
         fontsize=9.5,
         fontname="helv",
         color=(0.85, 0.84, 0.82),
     )
     page.insert_text(
         (44, 70),
-        _pdf_safe_text(
-            f"Prepared for: {user.name} ({user.role.upper()})   |   Generated UTC: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
-        ),
+        _pdf_safe_text(f"Prepared for: {user.name} ({user.role.upper()})   |   Generated UTC: {generated_utc}"),
         fontsize=8.5,
         fontname="helv",
         color=(0.72, 0.72, 0.72),
@@ -683,7 +735,7 @@ async def export_protocol_dossier_pdf(
     _draw_heading("3. Synthetic Cohort Eligibility Funnel")
     if funnel:
         _draw_lines(
-            f"Loaded Synthetic Cohort Size: {payload.total_cohort_size:,} patients\n"
+            f"Loaded Synthetic Cohort Size: {total_cohort_size:,} patients\n"
             f"Eligible Candidate Count: {int(funnel.get('final_eligible_count', 0)):,} ({funnel.get('overall_yield_percentage', 0)}% yield)\n"
             f"Screen Failure Rate: {funnel.get('screen_failure_rate', 0)}%"
         )
@@ -700,7 +752,7 @@ async def export_protocol_dossier_pdf(
 
     _draw_heading("5. Applied Protocol Amendments & Provenance Caveat")
     _draw_lines(
-        f"Applied Amendments in Session: {', '.join(payload.applied_amendment_ids) if payload.applied_amendment_ids else 'None applied (baseline protocol)'}"
+        f"Applied Amendments in Session: {', '.join(applied_amendment_ids) if applied_amendment_ids else 'None applied (baseline protocol)'}"
     )
     _draw_lines(
         "Provenance Notice: Cohort yields reflect ProtocolShield synthetic DuckDB data and deterministic burden formulas for protocol feasibility planning only.",
@@ -710,6 +762,129 @@ async def export_protocol_dossier_pdf(
 
     pdf_bytes = doc.tobytes()
     doc.close()
+    return pdf_bytes
+
+
+@router.post("/export-dossier")
+async def export_protocol_dossier_pdf(
+    payload: ProtocolDossierExportRequest,
+    user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """Generates and returns a binary Unicode-capable PDF Feasibility & Attrition Dossier using PyMuPDF."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            raise HTTPException(status_code=503, detail="PDF generator (PyMuPDF) is unavailable on this server.")
+
+    proto = payload.protocol
+    burden = proto.burden or burden_engine.calculate_protocol_burden(
+        proto.visits, study_duration_weeks=proto.study_duration_weeks
+    )
+    funnel = payload.funnel_data or {}
+    generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    if not hasattr(fitz, "Story") or not hasattr(fitz, "DocumentWriter"):
+        pdf_bytes = _render_helvetica_fallback_pdf(
+            fitz=fitz,
+            proto=proto,
+            burden=burden,
+            funnel=funnel,
+            user=user,
+            generated_utc=generated_utc,
+            applied_amendment_ids=list(payload.applied_amendment_ids or []),
+            total_cohort_size=payload.total_cohort_size,
+        )
+    else:
+        def _esc(val: Any) -> str:
+            return html.escape(_normalize_unicode_pdf_text(val), quote=True)
+
+        funnel_html = ""
+        if funnel:
+            stage_items = "".join(
+                "<div style='margin: 2px 0 2px 10px; font-size: 9pt;'>- "
+                f"{_esc(st.get('stage'))}: {_esc(format(int(st.get('count', 0)), ','))} ({_esc(st.get('pass_rate', 0))}%)</div>"
+                for st in (funnel.get("funnel_stages") or [])[:6]
+            )
+            cohort_str = _esc(f"{payload.total_cohort_size:,}")
+            elig_str = _esc(format(int(funnel.get("final_eligible_count", 0)), ","))
+            funnel_html = (
+                f"<p>Loaded Synthetic Cohort Size: {cohort_str} patients<br/>"
+                f"Eligible Candidate Count: {elig_str} ({_esc(funnel.get('overall_yield_percentage', 0))}% yield)<br/>"
+                f"Screen Failure Rate: {_esc(funnel.get('screen_failure_rate', 0))}%</p>{stage_items}"
+            )
+        else:
+            funnel_html = "<p>Cohort funnel simulation was not attached to this export snapshot.</p>"
+
+        visit_rows = "".join(
+            "<div style='margin: 3px 0 3px 8px; font-size: 8.8pt;'>"
+            + _esc(
+                f"- Wk {v.week_number} | {v.visit_name} ({v.total_clinic_minutes} min): "
+                + ", ".join(p.name for p in v.procedures[:4])
+                + (f" (+{len(v.procedures) - 4} more)" if len(v.procedures) > 4 else "")
+            )
+            + "</div>"
+            for v in proto.visits[:20]
+        )
+        peak_wks = ", ".join(f"Wk {w}" for w in (burden.peak_burden_weeks or [])) or "None identified"
+        amendments_text = ", ".join(payload.applied_amendment_ids) if payload.applied_amendment_ids else "None applied (baseline protocol)"
+
+        story_html = f"""
+        <html>
+        <body style="font-family: sans-serif; color: #333840; font-size: 9.5pt; line-height: 1.4;">
+          <div style="background-color: #1c1f21; color: #ffffff; padding: 14px 18px; margin-bottom: 14px;">
+            <div style="font-size: 13pt; font-weight: bold; margin-bottom: 4px;">PROTOCOLSHIELD FEASIBILITY &amp; ATTRITION DOSSIER</div>
+            <div style="font-size: 9.5pt; color: #d9d6d1;">Study ID: {_esc(proto.protocol_id)} &nbsp;|&nbsp; Phase: {_esc(proto.phase)} &nbsp;|&nbsp; Duration: {_esc(proto.study_duration_weeks)} Weeks</div>
+            <div style="font-size: 8.5pt; color: #b8b8b8; margin-top: 2px;">Prepared for: {_esc(user.name)} ({_esc(user.role.upper())}) &nbsp;|&nbsp; Generated UTC: {_esc(generated_utc)}</div>
+          </div>
+
+          <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">1. Protocol Overview</h2>
+          <p><strong>Title:</strong> {_esc(proto.title)}<br/>
+             <strong>Indication:</strong> {_esc(proto.indication)} &nbsp;|&nbsp; <strong>NCT ID:</strong> {_esc(proto.nct_id or 'Not Assigned')}<br/>
+             <strong>Target Enrollment:</strong> {_esc(proto.target_enrollment)} &nbsp;|&nbsp; <strong>Extraction Status:</strong> {_esc(proto.extraction_status or 'extracted')}</p>
+
+          <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">2. Tufts CSDD Patient Burden Index (PBI)</h2>
+          <p>Composite PBI Score: {_esc(burden.composite_pbi_score)} / 100 ({_esc(burden.attrition_risk_tier)} Friction)<br/>
+             Subscores -&gt; Temporal: {_esc(burden.temporal_burden_score)} | Invasive: {_esc(burden.invasive_burden_score)} | Cognitive: {_esc(burden.cognitive_burden_score)}<br/>
+             Scheduled Visits: {_esc(burden.total_study_visits)} | Clinic Dwell: {_esc(burden.total_clinic_hours)} hrs | Blood Draws: {_esc(burden.total_blood_draws)} | Scans: {_esc(burden.total_imaging_scans)} | Biopsies: {_esc(burden.total_biopsies)}<br/>
+             Peak Burden Weeks: {_esc(peak_wks)}</p>
+          <p style="color: #595961;">Clinical Rationale: {_esc(burden.clinical_risk_rationale)}</p>
+
+          <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">3. Synthetic Cohort Eligibility Funnel</h2>
+          {funnel_html}
+
+          <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">4. Schedule of Assessments Summary ({len(proto.visits)} Visits)</h2>
+          {visit_rows}
+
+          <h2 style="font-size: 11.5pt; color: #1f242b; border-bottom: 1px solid #d1ccc2; padding-bottom: 3px; margin: 12px 0 6px 0;">5. Applied Protocol Amendments &amp; Provenance Caveat</h2>
+          <p>Applied Amendments in Session: {_esc(amendments_text)}</p>
+          <p style="font-size: 8.5pt; color: #66666b;">Provenance Notice: Cohort yields reflect ProtocolShield synthetic DuckDB data and deterministic burden formulas for protocol feasibility planning only.</p>
+        </body>
+        </html>
+        """
+
+        story = fitz.Story(html=story_html)
+        buf = io.BytesIO()
+        writer = fitz.DocumentWriter(buf)
+        mediabox = fitz.Rect(0, 0, 595, 842)
+        where = fitz.Rect(42, 36, 553, 804)
+        more = 1
+        while more:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(dev, None)
+            writer.end_page()
+        writer.close()
+
+        doc = fitz.open(stream=buf.getvalue(), filetype="pdf")
+        try:
+            doc.subset_fonts()
+        except Exception:
+            pass
+        pdf_bytes = doc.tobytes(garbage=3, deflate=True)
+        doc.close()
 
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", proto.protocol_id or "protocol").strip("_") or "protocol"
     return Response(

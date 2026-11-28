@@ -353,3 +353,152 @@ def test_assistant_conversational_adaptation_history_and_live_db_facts(monkeypat
     assert "\n-" not in self_reply
     assert "guide" in self_reply.lower() or "explain" in self_reply.lower()
     assert len(self_reply) < 260
+
+
+def test_gemini_fallback_error_classification_transparency_and_voice_errors(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-fake-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-primary-test")
+    monkeypatch.setattr(settings, "GEMINI_FALLBACK_MODELS", ["gemini-primary-test", "gemini-lite-fallback"])
+    monkeypatch.setattr(settings, "GEMINI_MAX_RETRIES", 3)
+
+    doc_email = f"gemfallback.{uuid.uuid4().hex[:6]}@novartis.com"
+    uid = _create_temp_user(doc_email, "doctor")
+    token = create_access_token(
+        {"sub": uid, "email": doc_email, "name": "Gemini Fallback Tester", "role": "doctor", "token_version": 1}
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    attempt_log: list[str] = []
+    scenario_mode = {"kind": "rate_limit_then_ok"}
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            attempt_log.append(model)
+            kind = scenario_mode["kind"]
+            if kind == "rate_limit_then_ok":
+                if model == "gemini-primary-test":
+                    exc = RuntimeError("429 Too Many Requests: rate limit")
+                    exc.code = 429
+                    raise exc
+                return types.SimpleNamespace(text="PBI scores visit duration, invasiveness, and cognitive friction.")
+            if kind == "invalid_key":
+                exc = RuntimeError("401 API_KEY_INVALID bad key AIzaFakeSecretShouldNotLeak")
+                exc.code = 401
+                raise exc
+            if kind == "quota_all":
+                exc = RuntimeError("RESOURCE_EXHAUSTED quota exceeded")
+                exc.code = 429
+                raise exc
+            if kind == "timeout_all":
+                raise TimeoutError("Request timed out after 20000ms")
+            if kind == "voice_malformed_json":
+                return types.SimpleNamespace(text="not valid json {{")
+            if kind == "empty_chat":
+                return types.SimpleNamespace(text="   ")
+            return types.SimpleNamespace(text="OK")
+
+    class _FakeClient:
+        def __init__(self, api_key: str, **kwargs):
+            self.models = _FakeModels()
+
+    class _FakePart:
+        @staticmethod
+        def from_bytes(*, data: bytes, mime_type: str):
+            return {"data": len(data), "mime_type": mime_type}
+
+        @staticmethod
+        def from_text(*, text: str):
+            return {"text": text}
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeHttpOptions:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_types = types.ModuleType("google.genai.types")
+    fake_genai.Client = _FakeClient
+    fake_types.Part = _FakePart
+    fake_types.GenerateContentConfig = _FakeConfig
+    fake_types.HttpOptions = _FakeHttpOptions
+    fake_google.genai = fake_genai
+    fake_genai.types = fake_types
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    # 1. Primary 429 -> transparent failover to secondary Gemini model
+    attempt_log.clear()
+    scenario_mode["kind"] = "rate_limit_then_ok"
+    r1 = client.post("/api/v1/assistant/chat", headers=headers, json={"message": "What is PBI?"})
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["mode"] == "gemini"
+    assert b1["primary_model"] == "gemini-primary-test"
+    assert b1["model"] == "gemini-lite-fallback"
+    assert b1["fallback_used"] is True
+    assert "gemini-primary-test->gemini-lite-fallback" in b1["fallback_reason"]
+    assert "fallback model" in (b1["degraded_notice"] or "").lower()
+    assert attempt_log == ["gemini-primary-test", "gemini-lite-fallback"]
+
+    # 2. Invalid API key -> fast-fail on FIRST attempt without retrying secondary models or leaking secret
+    attempt_log.clear()
+    scenario_mode["kind"] = "invalid_key"
+    r2 = client.post("/api/v1/assistant/chat", headers=headers, json={"message": "What is eGFR?"})
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert attempt_log == ["gemini-primary-test"]
+    assert b2["mode"] == "local_knowledge_base"
+    assert b2["fallback_used"] is True
+    assert b2["fallback_reason"] == "gemini_auth_invalid"
+    assert b2["error_category"] == "auth_invalid"
+    assert "AIzaFakeSecret" not in b2["degraded_notice"]
+
+    # 3. Quota exhaustion across all models -> local verified fallback with quota_exhausted reason & HTTP 503 on voice
+    attempt_log.clear()
+    scenario_mode["kind"] = "quota_all"
+    r3 = client.post("/api/v1/assistant/chat", headers=headers, json={"message": "What is eGFR?"})
+    assert r3.status_code == 200
+    assert r3.json()["fallback_reason"] == "gemini_quota_exhausted"
+    assert len(attempt_log) == 2
+
+    v_quota = client.post(
+        "/api/v1/assistant/voice-chat",
+        headers=headers,
+        files={"audio": ("q.webm", b"RIFF0000WAVE", "audio/webm")},
+    )
+    assert v_quota.status_code == 503
+    assert "quota" in v_quota.json()["detail"].lower()
+
+    # 4. Timeout across all models -> chat falls back with gemini_timeout, voice returns 504
+    scenario_mode["kind"] = "timeout_all"
+    r4 = client.post("/api/v1/assistant/chat", headers=headers, json={"message": "What is ECOG?"})
+    assert r4.status_code == 200
+    assert r4.json()["fallback_reason"] == "gemini_timeout"
+
+    v_to = client.post(
+        "/api/v1/assistant/voice-chat",
+        headers=headers,
+        files={"audio": ("q.webm", b"RIFF0000WAVE", "audio/webm")},
+    )
+    assert v_to.status_code == 504
+
+    # 5. Malformed JSON in voice response -> 502 clear error; Empty chat text -> gemini_invalid_response fallback
+    scenario_mode["kind"] = "voice_malformed_json"
+    v_bad = client.post(
+        "/api/v1/assistant/voice-chat",
+        headers=headers,
+        files={"audio": ("q.webm", b"RIFF0000WAVE", "audio/webm")},
+    )
+    assert v_bad.status_code == 502
+    assert "malformed json" in v_bad.json()["detail"].lower()
+
+    scenario_mode["kind"] = "empty_chat"
+    r5 = client.post("/api/v1/assistant/chat", headers=headers, json={"message": "What is ECOG?"})
+    assert r5.status_code == 200
+    assert r5.json()["fallback_reason"] == "gemini_invalid_response"

@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.security import AuthenticatedUser, enforce_rate_limit, get_current_user, get_current_user_optional
 from app.engine.assistant_engine import (
     AssistantUnavailableError,
+    GeminiProviderError,
     build_welcome_payload,
     generate_chat_reply,
     generate_voice_reply,
@@ -153,6 +154,12 @@ async def assistant_voice_chat(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        )
+    except GeminiProviderError as exc:
+        logger.warning("Assistant voice Gemini error (category=%s).", exc.category)
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail=exc.public_message,
         )
     except Exception as exc:
         logger.warning("Assistant voice processing failed (%s).", type(exc).__name__)

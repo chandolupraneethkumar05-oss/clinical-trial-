@@ -23,6 +23,16 @@ class AssistantUnavailableError(Exception):
     """Raised when server-side LLM/audio reasoning is requested without configuration."""
 
 
+class GeminiProviderError(RuntimeError):
+    """Structured, secret-free error representing an upstream Gemini provider failure."""
+
+    def __init__(self, category: str, public_message: str, http_status: int = 503):
+        super().__init__(public_message)
+        self.category = category
+        self.public_message = public_message
+        self.http_status = http_status
+
+
 # Canonical, code-verified ProtocolShield & clinical trial glossary
 # Each entry provides clean facet variants so conversational follow-ups (1-line, small paragraph,
 # advantages, how-it-works, full form) adapt naturally instead of repeating the same text block.
@@ -1146,39 +1156,148 @@ def _build_gemini_system_instruction(
     )
 
 
-_FALLBACK_GEMINI_MODELS = (
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
-)
-
-# Short cooldown cache so deprecated (404) or overloaded (503) models aren't retried on every single turn
+# Short cooldown cache so deprecated (404) or overloaded (503) models aren't retried on every turn
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
+def get_gemini_model_candidates(primary_model: Optional[str] = None) -> list[str]:
+    """Returns deduplicated primary + fallback Gemini model identifiers from centralized Settings."""
+    configured_primary = (primary_model or settings.GEMINI_MODEL or "gemini-3.5-flash").strip()
+    configured_fallbacks = getattr(settings, "GEMINI_FALLBACK_MODELS", ["gemini-3.5-flash", "gemini-3.1-flash-lite"])
+    ordered: list[str] = []
+    for candidate in (configured_primary, *configured_fallbacks):
+        clean = str(candidate or "").strip()
+        if clean and clean not in ordered:
+            ordered.append(clean)
+    return ordered
+
+
+def _classify_gemini_exception(exc: Exception) -> tuple[str, bool, int, str]:
+    """
+    Classifies a Gemini SDK/network exception into (category, retry_next_model, http_status, safe_message).
+    Never reflects API keys, request headers, or patient data.
+    """
+    code = getattr(exc, "code", None)
+    err_text = str(exc)
+    err_lower = err_text.lower()
+    exc_name = type(exc).__name__.lower()
+
+    # Permanent configuration / authentication failures — fail fast without iterating fallbacks
+    if (
+        code in (401, 403)
+        or "api_key_invalid" in err_lower
+        or "api key not valid" in err_lower
+        or "invalid api key" in err_lower
+        or "permission_denied" in err_lower
+        or "permission denied" in err_lower
+        or "unauthorized" in err_lower
+    ):
+        return (
+            "auth_invalid",
+            False,
+            503,
+            "Gemini API authentication failed; verify server GEMINI_API_KEY configuration.",
+        )
+
+    if code == 404 or "not_found" in err_lower or "no longer available" in err_lower or "is not supported" in err_lower:
+        return (
+            "model_unsupported",
+            True,
+            502,
+            "Configured Gemini model is unavailable for this account.",
+        )
+
+    if "resource_exhausted" in err_lower or "exceeded your current quota" in err_lower or "quota" in err_lower:
+        return (
+            "quota_exhausted",
+            True,
+            503,
+            "Gemini API quota has been exhausted across configured models.",
+        )
+
+    if code == 429 or "too many requests" in err_lower or "rate limit" in err_lower:
+        return (
+            "rate_limited",
+            True,
+            503,
+            "Gemini API rate limit reached across configured models; please retry shortly.",
+        )
+
+    if (
+        code in (408, 504)
+        or isinstance(exc, TimeoutError)
+        or "deadline_exceeded" in err_lower
+        or "timed out" in err_lower
+        or "timeout" in err_lower
+        or "timeout" in exc_name
+    ):
+        return (
+            "timeout",
+            True,
+            504,
+            "Gemini API request timed out.",
+        )
+
+    if (
+        isinstance(exc, (ConnectionError, OSError))
+        or "connecterror" in exc_name
+        or "request error" in err_lower
+        or "connection" in err_lower
+        or "network" in err_lower
+        or "dns" in err_lower
+    ):
+        return (
+            "network_error",
+            True,
+            502,
+            "Network failure reaching Gemini API.",
+        )
+
+    if (
+        code in (500, 502, 503)
+        or "unavailable" in err_lower
+        or "high demand" in err_lower
+        or "overloaded" in err_lower
+    ):
+        return (
+            "service_unavailable",
+            True,
+            503,
+            "Gemini API service is temporarily unavailable.",
+        )
+
+    return ("service_unavailable", False, 502, "Gemini AI processing failed unexpectedly.")
+
+
 def _build_genai_client(genai_mod: Any, types_mod: Any) -> Any:
-    """Constructs a Gemini client with a bounded 20s HTTP timeout when supported by the SDK."""
+    """Constructs a Gemini client with configured bounded HTTP timeout when supported by the SDK."""
     api_key = settings.GEMINI_API_KEY.strip()
+    timeout_ms = max(1000, int(getattr(settings, "GEMINI_TIMEOUT_MS", 20000) or 20000))
     if hasattr(types_mod, "HttpOptions"):
         try:
-            return genai_mod.Client(api_key=api_key, http_options=types_mod.HttpOptions(timeout=20000))
+            return genai_mod.Client(api_key=api_key, http_options=types_mod.HttpOptions(timeout=timeout_ms))
         except TypeError:
             pass
     return genai_mod.Client(api_key=api_key)
 
 
-def _generate_with_model_fallback(client: Any, *, primary_model: str, contents: Any, config: Any) -> tuple[Any, str]:
-    """Calls Gemini with primary_model and fails over on deprecated (404) or high-demand/timeout (503/504) models."""
+def _generate_with_model_fallback(
+    client: Any,
+    *,
+    primary_model: str,
+    contents: Any,
+    config: Any,
+) -> tuple[Any, str]:
+    """
+    Calls Gemini with primary_model and bounded failover across centrally configured models.
+    Fails fast on permanent auth/config errors; applies short bounded backoff for transient errors on real clients.
+    """
     is_real_client = str(type(client).__module__).startswith("google.genai")
     now = time.monotonic()
 
-    ordered: list[str] = []
-    for candidate in (primary_model, *_FALLBACK_GEMINI_MODELS):
-        clean = (candidate or "").strip()
-        if clean and clean not in ordered:
-            ordered.append(clean)
+    ordered = get_gemini_model_candidates(primary_model)
+    max_attempts = max(1, int(getattr(settings, "GEMINI_MAX_RETRIES", 3) or 3))
+    ordered = ordered[:max_attempts]
 
     candidates = (
         [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now] or ordered
@@ -1186,41 +1305,45 @@ def _generate_with_model_fallback(client: Any, *, primary_model: str, contents: 
         else ordered
     )
 
+    last_category = "service_unavailable"
+    last_http_status = 503
+    last_message = "All configured Gemini models were unavailable."
     last_exc: Optional[Exception] = None
+
     for idx, mdl in enumerate(candidates):
         try:
             return client.models.generate_content(model=mdl, contents=contents, config=config), mdl
         except Exception as exc:
             last_exc = exc
-            code = getattr(exc, "code", None)
-            err_text = str(exc)
-            err_lower = err_text.lower()
-            is_missing = (
-                code == 404
-                or "NOT_FOUND" in err_text
-                or "no longer available" in err_lower
-            )
-            is_transient_busy = (
-                code in (408, 429, 500, 503, 504)
-                or "UNAVAILABLE" in err_text
-                or "DEADLINE_EXCEEDED" in err_text
-                or "high demand" in err_lower
-                or "overloaded" in err_lower
-                or "timed out" in err_lower
-                or "timeout" in err_lower
-            )
-            if is_real_client and is_missing:
-                _MODEL_COOLDOWN_UNTIL[mdl] = time.monotonic() + 3600.0
-            elif is_real_client and is_transient_busy:
-                _MODEL_COOLDOWN_UNTIL[mdl] = time.monotonic() + 60.0
+            category, retry_next, http_status, public_msg = _classify_gemini_exception(exc)
+            last_category = category
+            last_http_status = http_status
+            last_message = public_msg
 
-            if (is_missing or is_transient_busy) and idx + 1 < len(candidates):
-                logger.info("Gemini model '%s' unavailable (%s); failing over to next model.", mdl, code or type(exc).__name__)
+            if is_real_client:
+                if category == "model_unsupported":
+                    _MODEL_COOLDOWN_UNTIL[mdl] = time.monotonic() + 3600.0
+                elif category in {"quota_exhausted", "rate_limited", "service_unavailable", "timeout"}:
+                    _MODEL_COOLDOWN_UNTIL[mdl] = time.monotonic() + 60.0
+
+            if not retry_next:
+                logger.warning("Gemini model '%s' failed permanently (%s); aborting fallback.", mdl, category)
+                raise GeminiProviderError(category, public_msg, http_status=http_status) from exc
+
+            if idx + 1 < len(candidates):
+                logger.info(
+                    "Gemini model '%s' unavailable (category=%s, type=%s); failing over to next candidate.",
+                    mdl,
+                    category,
+                    type(exc).__name__,
+                )
+                if is_real_client and category in {"rate_limited", "quota_exhausted", "service_unavailable", "network_error"}:
+                    time.sleep(min(0.25 * (2 ** idx), 1.0))
                 continue
-            raise
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("No Gemini model candidates configured.")
+
+            raise GeminiProviderError(last_category, last_message, http_status=last_http_status) from exc
+
+    raise GeminiProviderError(last_category, last_message, http_status=last_http_status) from last_exc
 
 
 def generate_chat_reply(
@@ -1237,7 +1360,7 @@ def generate_chat_reply(
     ctx = client_context or {}
 
     if not is_gemini_configured():
-        return _format_local_grounded_reply(
+        out = _format_local_grounded_reply(
             question=question,
             user_role=user_role,
             matched=matched,
@@ -1245,7 +1368,13 @@ def generate_chat_reply(
             facts=facts,
             prev_assistant=prev_assistant,
         )
+        out["primary_model"] = None
+        out["model"] = None
+        out["fallback_used"] = False
+        out["degraded_notice"] = None
+        return out
 
+    primary_model = get_gemini_model_candidates()[0]
     try:
         from google import genai
         from google.genai import types
@@ -1271,7 +1400,6 @@ def generate_chat_reply(
         turn_lines.append(f"User: {question.strip()}")
         prompt_text = "\n".join(turn_lines)
 
-        primary_model = (settings.GEMINI_MODEL or "gemini-3.5-flash").strip()
         response, used_model = _generate_with_model_fallback(
             client,
             primary_model=primary_model,
@@ -1284,23 +1412,48 @@ def generate_chat_reply(
         )
         reply_text = (getattr(response, "text", None) or "").strip()
         if not reply_text:
-            raise ValueError("Empty response from Gemini model.")
+            raise GeminiProviderError("invalid_response", "Gemini returned an empty response.", http_status=502)
 
+        model_failover_used = used_model != primary_model
         sources = [e["term"] for e in matched] if matched else ["ProtocolShield Verified System Context"]
         return {
             "reply": reply_text,
             "voice_script": strip_markdown_for_speech(reply_text),
             "mode": "gemini",
+            "primary_model": primary_model,
             "model": used_model,
+            "fallback_used": model_failover_used,
             "llm_configured": True,
             "sources": sources,
             "suggested_questions": _pick_followups(matched[0]["id"], user_role) if matched else build_welcome_payload(user_name, user_role)["suggested_questions"],
             "clarification_note": clarification_note,
-            "fallback_reason": None,
+            "fallback_reason": f"model_fallback:{primary_model}->{used_model}" if model_failover_used else None,
+            "degraded_notice": (
+                f"Primary model '{primary_model}' was unavailable; answer generated via fallback model '{used_model}'."
+                if model_failover_used
+                else None
+            ),
         }
+    except GeminiProviderError as exc:
+        logger.warning("Gemini chat failed (category=%s); falling back to verified local knowledge base.", exc.category)
+        out = _format_local_grounded_reply(
+            question=question,
+            user_role=user_role,
+            matched=matched,
+            clarification_note=clarification_note,
+            facts=facts,
+            prev_assistant=prev_assistant,
+            fallback_reason=f"gemini_{exc.category}",
+        )
+        out["primary_model"] = primary_model
+        out["model"] = None
+        out["fallback_used"] = True
+        out["error_category"] = exc.category
+        out["degraded_notice"] = f"{exc.public_message} Answered from verified local knowledge base."
+        return out
     except Exception as exc:
         logger.warning("Gemini chat failed (%s); falling back to verified local knowledge base.", type(exc).__name__)
-        return _format_local_grounded_reply(
+        out = _format_local_grounded_reply(
             question=question,
             user_role=user_role,
             matched=matched,
@@ -1309,6 +1462,12 @@ def generate_chat_reply(
             prev_assistant=prev_assistant,
             fallback_reason="gemini_unavailable",
         )
+        out["primary_model"] = primary_model
+        out["model"] = None
+        out["fallback_used"] = True
+        out["error_category"] = "service_unavailable"
+        out["degraded_notice"] = "Gemini AI is temporarily unavailable; answered from verified local knowledge base."
+        return out
 
 
 def generate_voice_reply(
@@ -1321,6 +1480,7 @@ def generate_voice_reply(
     """
     Transcribes and answers an audio voice query using Gemini multimodal input.
     Raises AssistantUnavailableError when GEMINI_API_KEY is not configured.
+    Raises GeminiProviderError when Gemini fails or returns malformed output.
     """
     if not is_gemini_configured():
         raise AssistantUnavailableError(
@@ -1348,7 +1508,7 @@ def generate_voice_reply(
     )
 
     client = _build_genai_client(genai, types)
-    primary_model = (settings.GEMINI_MODEL or "gemini-3.5-flash").strip()
+    primary_model = get_gemini_model_candidates()[0]
     response, used_model = _generate_with_model_fallback(
         client,
         primary_model=primary_model,
@@ -1365,27 +1525,38 @@ def generate_voice_reply(
     )
 
     raw_text = (getattr(response, "text", None) or "").strip()
-    transcript = ""
-    reply_text = ""
-    if raw_text:
-        try:
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict):
-                transcript = str(parsed.get("transcript", "")).strip()
-                reply_text = str(parsed.get("reply", "")).strip()
-        except Exception:
-            reply_text = raw_text
+    if not raw_text:
+        raise GeminiProviderError("invalid_response", "Gemini returned an empty voice response.", http_status=502)
 
+    try:
+        parsed = json.loads(raw_text)
+    except (ValueError, TypeError) as exc:
+        raise GeminiProviderError("invalid_response", "Gemini returned malformed JSON for audio analysis.", http_status=502) from exc
+
+    if not isinstance(parsed, dict):
+        raise GeminiProviderError("invalid_response", "Gemini returned an unexpected voice payload structure.", http_status=502)
+
+    transcript = str(parsed.get("transcript", "")).strip()
+    reply_text = str(parsed.get("reply", "")).strip()
     if not reply_text:
-        reply_text = "I could not hear a clear question in that audio recording. Please try speaking again or type your question."
+        raise GeminiProviderError("invalid_response", "Gemini audio response did not include a spoken reply.", http_status=502)
 
+    model_failover_used = used_model != primary_model
     matched, clarification_note = match_glossary_entries(transcript or reply_text, limit=3)
     return {
         "transcript": transcript or "(Audio processed)",
         "reply": reply_text,
         "voice_script": strip_markdown_for_speech(reply_text),
         "mode": "gemini_audio",
+        "primary_model": primary_model,
         "model": used_model,
+        "fallback_used": model_failover_used,
+        "fallback_reason": f"model_fallback:{primary_model}->{used_model}" if model_failover_used else None,
+        "degraded_notice": (
+            f"Primary model '{primary_model}' was unavailable; processed audio with '{used_model}'."
+            if model_failover_used
+            else None
+        ),
         "llm_configured": True,
         "sources": [e["term"] for e in matched] if matched else ["ProtocolShield Verified Audio Context"],
         "suggested_questions": build_welcome_payload(user_name, user_role)["suggested_questions"],

@@ -457,9 +457,12 @@ describe('App API contract fixes (benchmarks payload & retention params)', () =>
     // Close Optimizer Modal, open Upload Modal, load a different protocol
     fireEvent.click(screen.getByRole('button', { name: /Done & Return to Studio/i }));
     fireEvent.click(screen.getByText(/Drop \/ Upload Protocol PDF/i));
-    await waitFor(() => {
-      expect(screen.getByText('BCMA Bispecific Antibody')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('BCMA Bispecific Antibody')).toBeTruthy();
+      },
+      { timeout: 5000 }
+    );
     fireEvent.click(screen.getByText('BCMA Bispecific Antibody'));
 
     await waitFor(

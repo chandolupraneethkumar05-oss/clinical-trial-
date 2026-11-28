@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     # AI Assistant / Protocol Intelligence (optional — server-side only; falls back to verified local glossary if empty)
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash"
+    GEMINI_FALLBACK_MODELS: list[str] = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    GEMINI_TIMEOUT_MS: int = 20000
+    GEMINI_MAX_RETRIES: int = 3
 
     # Email delivery (for production password-reset emails)
     # Supported providers: "resend", "sendgrid", "mailgun", "smtp"
@@ -118,7 +121,7 @@ class Settings(BaseSettings):
     # In production, set FRONTEND_URL and/or BACKEND_CORS_ORIGINS via environment variables.
     BACKEND_CORS_ORIGINS: list[str] = list(_DEFAULT_CORS_ORIGINS)
 
-    @field_validator("BACKEND_CORS_ORIGINS", "TRUSTED_PROXIES", mode="before")
+    @field_validator("BACKEND_CORS_ORIGINS", "TRUSTED_PROXIES", "GEMINI_FALLBACK_MODELS", mode="before")
     @classmethod
     def parse_list_setting(cls, v: Any) -> list[str]:
         return _parse_str_list(v)
