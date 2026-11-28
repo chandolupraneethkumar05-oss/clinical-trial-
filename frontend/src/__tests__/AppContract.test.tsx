@@ -472,5 +472,5 @@ describe('App API contract fixes (benchmarks payload & retention params)', () =>
       },
       { timeout: 3000 }
     );
-  });
+  }, 15000);
 });

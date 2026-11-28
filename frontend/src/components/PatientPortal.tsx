@@ -412,9 +412,9 @@ export const PatientPortal: FC<PatientPortalProps> = ({
     const errors: string[] = [];
 
     if (profile.age === null) {
-      errors.push('Age (18–95 years) is required');
-    } else if (!Number.isFinite(profile.age) || !Number.isInteger(profile.age) || profile.age < 18 || profile.age > 95) {
-      errors.push('Age must be a whole number between 18 and 95');
+      errors.push('Age (0–120 years) is required');
+    } else if (!Number.isFinite(profile.age) || !Number.isInteger(profile.age) || profile.age < 0 || profile.age > 120) {
+      errors.push('Age must be a whole number between 0 and 120');
     }
 
     if (!profile.cancer_stage || !profile.cancer_stage.trim()) {
@@ -783,8 +783,8 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                 <input
                   id="patient-age"
                   type="number"
-                  min="18"
-                  max="95"
+                  min="0"
+                  max="120"
                   placeholder="e.g. 58"
                   value={profile.age !== null && Number.isFinite(profile.age) ? profile.age : ''}
                   onChange={(e) => {

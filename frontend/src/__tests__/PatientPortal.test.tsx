@@ -514,4 +514,52 @@ describe('PatientPortal clinical safety, provenance, validation & concurrency', 
       expect(screen.getAllByText(/Conflicting renal eGFR\/CrCl cutoffs detected/i).length).toBeGreaterThanOrEqual(1);
     });
   });
+
+  it('allows adolescent/pediatric screening ages (0-120) when submitting patient inputs', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/v1/patient/screenings') || url.includes('/api/v1/patient/interests')) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      if (url.endsWith('/api/v1/patient/screen-eligibility')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              screening_id: 'SCR-ADO-15',
+              patient_id: TEST_PATIENT_USER.id,
+              data_provenance: 'patient_reported',
+              provenance_verified: false,
+              is_synthetic_data: false,
+              matches: [],
+              recruitment_support_summary: 'Evaluated.',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <PatientPortal
+        user={TEST_PATIENT_USER}
+        onSignOut={vi.fn()}
+        onSwitchPersona={vi.fn()}
+        onOpenAuth={vi.fn()}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText(/Age \(Years\)/i), { target: { value: '15' } });
+    fireEvent.change(screen.getByLabelText(/Cancer Stage/i), { target: { value: 'Stage IV (Oligometastatic)' } });
+    fireEvent.click(screen.getByRole('button', { name: /ECOG 0/i }));
+    fireEvent.change(screen.getByLabelText(/Kidney eGFR/i), { target: { value: '85' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run Eligibility Screening/i }));
+
+    await waitFor(() => {
+      const screenCalls = fetchMock.mock.calls.filter(([u]) =>
+        String(u).endsWith('/api/v1/patient/screen-eligibility')
+      );
+      expect(screenCalls).toHaveLength(1);
+    });
+  });
 });

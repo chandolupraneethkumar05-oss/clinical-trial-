@@ -361,12 +361,14 @@ class ProtocolOptimizationAdvisor:
             updated_protocol.eligibility.inclusion_criteria = new_inclusions
             for crit in updated_protocol.eligibility.criteria:
                 if crit.criterion_id == "CRIT-EGFR":
+                    crit.criterion_type = "INCLUSION"
                     crit.threshold = 50.0
                     crit.comparator = ">="
                     crit.description = "Adequate renal function: eGFR >= 50 mL/min/1.73m2 (Amended AMD-01)"
                     crit.source_type = "HUMAN_VERIFIED"
                     crit.review_status = "VERIFIED"
                     crit.validation_status = "VALIDATED"
+                    crit.conflict_details = None
 
         elif target.category == "STABLE_CNS":
             new_exclusions = []
@@ -378,10 +380,14 @@ class ProtocolOptimizationAdvisor:
             updated_protocol.eligibility.exclusion_criteria = new_exclusions
             for crit in updated_protocol.eligibility.criteria:
                 if crit.criterion_id == "CRIT-CNS":
+                    crit.criterion_type = "EXCLUSION"
+                    crit.threshold = True
+                    crit.comparator = "!="
                     crit.description = "Untreated/active CNS metastases excluded (stable treated permitted via AMD-03)"
                     crit.source_type = "HUMAN_VERIFIED"
                     crit.review_status = "VERIFIED"
                     crit.validation_status = "VALIDATED"
+                    crit.conflict_details = None
 
         elif target.category == "RE_BIOPSY":
             if target.procedure_modifications:
@@ -404,6 +410,18 @@ class ProtocolOptimizationAdvisor:
                     ):
                         p.estimated_duration_minutes = 60
                         p.name = "Baseline Clinic Infusion + Decentralized In-Home Serial PK"
+
+        updated_protocol.eligibility.has_conflicting_criteria = any(
+            c.review_status == "AMBIGUOUS" or c.criterion_type == "CONFLICT" or bool(c.conflict_details)
+            for c in updated_protocol.eligibility.criteria
+        )
+        updated_protocol.eligibility.has_unverified_criteria = (
+            updated_protocol.eligibility.has_conflicting_criteria
+            or any(
+                c.review_status in {"NEEDS_REVIEW", "UNEXTRACTED", "AMBIGUOUS"}
+                for c in updated_protocol.eligibility.criteria
+            )
+        )
 
         updated_burden = burden_engine.calculate_protocol_burden(
             updated_protocol.visits,

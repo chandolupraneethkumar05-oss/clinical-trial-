@@ -171,12 +171,13 @@ def _extract_ecog(text: str) -> Optional[int]:
     return distinct[0]
 
 
-def _extract_ecog_candidates(text: str) -> list[tuple[int, str, str]]:
+def _extract_ecog_candidates(text: str, excl_text: str = "") -> list[tuple[int, str, str]]:
     """Returns list of (max_ecog, method_note, matched_snippet) without fabricating defaults."""
     candidates: list[tuple[int, str, str]] = []
     range_pat = r"ecog\s*(?:ps|performance\s+status)?\s*(?:score\s+)?(?:of\s+)?0\s*(?:,|[-–]|to|or)\s*(?:1\s*(?:,|or)\s*)?([0-4])\b"
     le_pat = r"(?:ecog(?:\s+(?:ps|performance\s+status))?|performance\s+status)\s*(?:[≤<]=?)\s*([0-4])\b"
-    eq_pat = r"ecog\s*(?:ps|performance\s+status)?\s*(?:score\s+)?(?:of\s+|=\s*)([0-4])\b"
+    # Prevent "ECOG performance status of 0 or 1" from matching "of 0" separately
+    eq_pat = r"ecog\s*(?:ps|performance\s+status)?\s*(?:score\s+)?(?:of\s+|=\s*)([0-4])\b(?!\s*(?:,|[-–]|to|or)\s*[0-4])"
     kps_pat = r"karnofsky.*?(?:[≥>]=?)\s*(\d{2,3})\b"
 
     for pat, note in ((range_pat, "explicit"), (le_pat, "explicit"), (eq_pat, "explicit")):
@@ -186,6 +187,15 @@ def _extract_ecog_candidates(text: str) -> list[tuple[int, str, str]]:
                 snippet = text[max(0, m.start() - 15):min(len(text), m.end() + 25)].strip()
                 if not any(existing[0] == val and existing[1] == note for existing in candidates):
                     candidates.append((val, note, snippet))
+
+    if excl_text:
+        excl_ge_pat = r"(?:ecog(?:\s+(?:ps|performance\s+status))?|performance\s+status)\s*(?:score\s+)?(?:[≥>]=?|at\s+least)\s*([1-4])\b"
+        for m in re.finditer(excl_ge_pat, excl_text, re.IGNORECASE):
+            val = int(m.group(1)) - 1
+            if 0 <= val <= 4:
+                snippet = excl_text[max(0, m.start() - 15):min(len(excl_text), m.end() + 25)].strip()
+                if not any(existing[0] == val for existing in candidates):
+                    candidates.append((val, "explicit", snippet))
 
     if not candidates:
         for m in re.finditer(kps_pat, text, re.IGNORECASE):
@@ -412,8 +422,6 @@ class ProtocolPDFParser:
 
                         for col_idx, title, wk in visit_cols:
                             procs = col_procs[col_idx]
-                            if not procs:
-                                procs = [AssessmentProcedure(**STANDARD_PROCEDURE_CATALOG["vitals"])]
                             visits_by_col.append((title, wk, procs))
                         if len(visits_by_col) >= 3:
                             break
@@ -617,7 +625,7 @@ class ProtocolPDFParser:
             )
 
         # ── 3B. ECOG Performance Status (never defaults to 1) ────────────────
-        ecog_hits = _extract_ecog_candidates(eligibility_text)
+        ecog_hits = _extract_ecog_candidates(eligibility_text, excl_text="\n".join(exclusion))
         distinct_ecog = sorted({val for val, _, _ in ecog_hits})
         if len(distinct_ecog) > 1:
             ecog_conflict = f"Conflicting ECOG performance bounds detected: {', '.join(str(x) for x in distinct_ecog)}."
@@ -1444,9 +1452,6 @@ class ProtocolPDFParser:
             else:
                 next_context = " ".join(candidate_lines[idx:idx + 4])
                 proc_keys = _detect_procedures_in_line(next_context)
-
-            if "vitals" not in proc_keys:
-                proc_keys.insert(0, "vitals")
 
             procedures = [
                 AssessmentProcedure(**STANDARD_PROCEDURE_CATALOG[k])

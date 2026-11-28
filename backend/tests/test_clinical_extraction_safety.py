@@ -429,3 +429,124 @@ def test_full_end_to_end_upload_human_verification_screening_audit_and_export():
     finally:
         with db_client.transaction() as tx:
             tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
+
+
+# ── 7. Final Hardening Fixes: ECOG Phrase, Unmarked SoA, Adolescent Age, Patch Remove & Optimizer Persist
+
+def test_ecog_phrase_0_or_1_and_exclusion_ge2_no_false_conflict():
+    pdf_bytes = _build_pdf_bytes([[
+        "Phase II Oncology Protocol ECOG Phrase Check",
+        "Inclusion Criteria:",
+        "1. ECOG performance status of 0 or 1 and age >= 18 years.",
+        "Exclusion Criteria:",
+        "1. ECOG performance status >= 2.",
+        "Schedule of Assessments:",
+        "Visit 1 (Screening) - Week -1: Informed Consent Only",
+        "Cycle 1 Day 1 - Week 0: IV Infusion",
+        "End of Treatment - Week 12: Informed Consent Review",
+    ]])
+    parsed = ProtocolPDFParser().parse(pdf_bytes, "ecog_phrase_and_soa.pdf")
+    filters = parsed.eligibility.structured_filters
+    assert filters["max_ecog"] == 1
+    assert parsed.eligibility.has_conflicting_criteria is False
+
+    # Visit with "Informed Consent Only" must NOT silently inject "Vital Signs"
+    by_visit = {v.visit_name: v for v in parsed.visits}
+    screening = next(v for name, v in by_visit.items() if "Screening" in name)
+    assert all(p.name != "Vital Signs & Anthropometrics" for p in screening.procedures)
+
+
+def test_pediatric_patient_age_screening_and_remove_patch_without_filter_key():
+    doc_tok = _signin("elena.vance@novartis.com", "Novartis2026!")
+    pat_tok = _signin("john.miller@patient.org", "Patient2026!")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+    pat_headers = {"Authorization": f"Bearer {pat_tok}"}
+
+    pdf_bytes = _build_pdf_bytes([[
+        "Phase II Adolescent & Adult Sarcoma Protocol",
+        "Inclusion Criteria:",
+        "1. Age >= 12 and <= 39 years.",
+        "2. ECOG <= 1 and eGFR >= 60 mL/min.",
+        "Exclusion Criteria:",
+        "1. Active brain metastases (stable treated lesions permitted).",
+    ]])
+    up_resp = client.post(
+        "/api/v1/protocol/upload",
+        headers=doc_headers,
+        files={"file": ("adolescent_trial.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up_resp.status_code == 200
+    proto_id = up_resp.json()["protocol_id"]
+
+    try:
+        # Remove CRIT-EGFR via patch WITHOUT passing filter_key -> must also remove min_egfr from structured_filters
+        rem_resp = client.post(
+            f"/api/v1/protocol/{proto_id}/criteria/verify",
+            headers=doc_headers,
+            json={"criteria": [{"criterion_id": "CRIT-EGFR", "action": "remove"}]},
+        )
+        assert rem_resp.status_code == 200
+        verified_proto = rem_resp.json()
+        assert "min_egfr" not in verified_proto["eligibility"]["structured_filters"]
+        assert verified_proto["eligibility"]["structured_filters"]["min_age"] == 12
+        assert verified_proto["eligibility"]["structured_filters"]["max_age"] == 39
+
+        # Patient age=15 must be accepted (HTTP 200) and evaluate adolescent trial as ELIGIBLE
+        scr_resp = client.post(
+            "/api/v1/patient/screen-eligibility",
+            headers=pat_headers,
+            json={
+                "age": 15,
+                "cancer_stage": "Stage IV (Oligometastatic)",
+                "ecog_score": 0,
+                "egfr_ml_min": 50.0,
+                "has_active_brain_mets": False,
+                "has_stable_brain_mets": False,
+            },
+        )
+        assert scr_resp.status_code == 200
+        ado_match = next(m for m in scr_resp.json()["matches"] if m["protocol_id"] == proto_id)
+        assert ado_match["evaluation_state"] == "ELIGIBLE"
+        assert ado_match["match_score_pct"] == 100.0
+    finally:
+        with db_client.transaction() as tx:
+            tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
+
+
+def test_optimizer_amendment_persists_back_to_uploaded_protocol_in_duckdb():
+    doc_tok = _signin("elena.vance@novartis.com", "Novartis2026!")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+
+    pdf_bytes = _build_pdf_bytes([[
+        "Phase III Renal-Restrictive Study Persist Check",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years with Stage IV NSCLC.",
+        "2. ECOG <= 1 and eGFR >= 60 mL/min.",
+        "Exclusion Criteria:",
+        "1. Active brain metastases.",
+    ]])
+    up_resp = client.post(
+        "/api/v1/protocol/upload",
+        headers=doc_headers,
+        files={"file": ("amend_persist.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up_resp.status_code == 200
+    uploaded = up_resp.json()
+    proto_id = uploaded["protocol_id"]
+
+    try:
+        amend_resp = client.post(
+            "/api/v1/optimizer/apply-amendment",
+            headers=doc_headers,
+            json={"protocol": uploaded, "amendment_id": "AMD-01"},
+        )
+        assert amend_resp.status_code == 200
+        assert amend_resp.json()["eligibility"]["structured_filters"]["min_egfr"] == 50.0
+
+        list_resp = client.get("/api/v1/protocol/uploaded", headers=doc_headers)
+        assert list_resp.status_code == 200
+        stored = next(p for p in list_resp.json() if p["protocol_id"] == proto_id)
+        assert stored["eligibility"]["structured_filters"]["min_egfr"] == 50.0
+    finally:
+        with db_client.transaction() as tx:
+            tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))

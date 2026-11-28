@@ -56,7 +56,7 @@ class PatientScreeningInput(BaseModel):
         default=False,
         description="Honored exclusively for authenticated doctor or admin callers",
     )
-    age: int = Field(..., ge=18, le=95, description="Required patient age in years (18-95)")
+    age: int = Field(..., ge=0, le=120, description="Required patient age in years (0-120)")
     gender: Optional[str] = Field(default=None, max_length=40)
     primary_cancer_type: Optional[str] = Field(default=None, max_length=120)
     cancer_stage: str = Field(..., min_length=1, max_length=100, description="Required cancer stage")

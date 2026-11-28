@@ -856,6 +856,13 @@ async def verify_protocol_criteria(
                 verified_at=now_iso,
             )
 
+    # Purge any filter key whose mapped criterion ID was explicitly removed
+    if removed_ids:
+        updated_filters = {
+            k: v for k, v in updated_filters.items()
+            if (_FILTER_TO_CRITERION_META.get(k, (f"CRIT-{k.upper()}",))[0] not in removed_ids)
+        }
+
     # Validate merged structured_filters against CohortFilterCriteria bounds
     allowed_model_fields = set(CohortFilterCriteria.model_fields.keys())
     filter_candidate = {k: v for k, v in updated_filters.items() if k in allowed_model_fields}
@@ -873,6 +880,8 @@ async def verify_protocol_criteria(
     for fkey, fval in updated_filters.items():
         meta = _FILTER_TO_CRITERION_META.get(fkey)
         cid = meta[0] if meta else f"CRIT-{fkey.upper()}"
+        if cid in removed_ids:
+            continue
         existing = existing_by_id.get(cid)
         ctype = meta[3] if meta else (existing.criterion_type if existing else "INCLUSION")
         if ctype == "CONFLICT":

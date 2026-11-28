@@ -8,6 +8,7 @@ from app.models.protocol import ClinicalTrialProtocol
 from app.models.amendment import ProtocolAmendmentProposal
 from app.engine.optimizer_engine import protocol_optimizer
 from app.core.security import require_role, AuthenticatedUser
+from app.db.duckdb_client import db_client
 
 router = APIRouter(prefix="/optimizer", tags=["AI Protocol Optimizer"])
 logger = logging.getLogger(__name__)
@@ -52,6 +53,19 @@ async def apply_protocol_amendment(
         updated_protocol = protocol_optimizer.apply_amendment_to_protocol(
             payload.protocol, payload.amendment_id
         )
+        try:
+            with db_client.transaction() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM uploaded_protocols WHERE protocol_id = ?",
+                    (updated_protocol.protocol_id,),
+                ).fetchone()
+                if exists:
+                    conn.execute(
+                        "UPDATE uploaded_protocols SET data_json = ? WHERE protocol_id = ?",
+                        (updated_protocol.model_dump_json(), updated_protocol.protocol_id),
+                    )
+        except Exception:
+            logger.exception("Failed to persist applied amendment for uploaded protocol %s", updated_protocol.protocol_id)
         try:
             from app.api.routes_audit import record_audit_event
             record_audit_event(
