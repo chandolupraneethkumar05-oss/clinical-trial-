@@ -78,7 +78,7 @@ export const AuditTrailView: FC<AuditTrailViewProps> = ({
           <div className="flex items-center space-x-2">
             <ShieldCheck className="h-4 w-4 text-terracotta-600" />
             <h2 className="font-serif font-bold text-sm text-charcoal-900 tracking-tight">
-              Cryptographic SHA-256 Audit Trail (21 CFR Part 11 Architecture)
+              Cryptographic SHA-256 Audit Trail (Hash-Chained Integrity)
             </h2>
             {isDemoMode ? (
               <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
@@ -91,7 +91,7 @@ export const AuditTrailView: FC<AuditTrailViewProps> = ({
               </span>
             ) : (
               <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-linen-200 text-charcoal-700 border border-linen-300">
-                IMMUTABLE LEDGER
+                HASH-CHAINED LEDGER
               </span>
             )}
           </div>

@@ -1168,7 +1168,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                 </div>
                 <div className="flex items-center space-x-2.5">
                   <span className="h-2 w-2 rounded-full bg-sage-600" />
-                  <span>Cryptographically Sealed 21 CFR Part 11 Audit Trail</span>
+                  <span>Tamper-Evident SHA-256 Hash-Chained Audit Trail</span>
                 </div>
                 <div className="flex items-center space-x-2.5">
                   <span className="h-2 w-2 rounded-full bg-sage-600" />
@@ -1209,7 +1209,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                   Engineered for strict clinical audit standards.
                 </h3>
                 <p className="text-xs sm:text-sm text-charcoal-300 mt-3 leading-relaxed">
-                  Every calculation, parameter variance, and amendment proposal is recorded in an immutable SHA-256 cryptographic hash chain designed to support 21 CFR Part 11 record-integrity and ICH GCP E6(R2) traceability requirements.
+                  Every calculation, parameter variance, and amendment proposal is recorded in a tamper-evident SHA-256 cryptographic hash chain engineered to support record integrity and clinical traceability workflows.
                 </p>
                 <div className="mt-4 p-3 rounded-xl bg-charcoal-950/80 border border-white/10 text-[11px] text-slate-300">
                   <span className="font-semibold text-terracotta-300">Compliance Architecture Notice: </span>
@@ -1224,8 +1224,8 @@ export const LandingPage: FC<LandingPageProps> = ({
                     <Lock className="h-5 w-5" />
                   </div>
                   <div>
-                    <span className="font-serif font-bold text-xs text-white block">21 CFR Part 11</span>
-                    <span className="text-[10px] text-slate-400 font-mono">Cryptographic Hash Chain</span>
+                    <span className="font-serif font-bold text-xs text-white block">SHA-256 Ledger</span>
+                    <span className="text-[10px] text-slate-400 font-mono">Tamper-Evident Hash Chain</span>
                   </div>
                 </div>
 
@@ -1584,10 +1584,10 @@ export const LandingPage: FC<LandingPageProps> = ({
                     Governance
                   </span>
                   <ul className="space-y-2 text-charcoal-600">
-                    <li><span className="text-charcoal-700 font-medium">21 CFR Part 11</span></li>
+                    <li><span className="text-charcoal-700 font-medium">SHA-256 Hash-Chained Audit</span></li>
                     <li><span className="text-charcoal-700 font-medium">ICH GCP E6(R2)</span></li>
                     <li><span className="text-charcoal-700 font-medium">CDISC Data Model</span></li>
-                    <li><span className="text-charcoal-700 font-medium">HIPAA De-Identified</span></li>
+                    <li><span className="text-charcoal-700 font-medium">Synthetic De-Identified</span></li>
                   </ul>
                 </div>
 

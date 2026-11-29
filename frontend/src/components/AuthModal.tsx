@@ -1094,7 +1094,7 @@ export const AuthModal: FC<AuthModalProps> = ({
                     Password Reset Complete
                   </p>
                   <p className="text-xs text-charcoal-600">
-                    Your credentials have been securely updated in accordance with 21 CFR Part 11 security protocols.
+                    Your credentials have been securely updated and logged to the SHA-256 hash-chained audit trail.
                   </p>
                   <button
                     onClick={() => {

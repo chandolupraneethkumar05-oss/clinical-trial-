@@ -15,6 +15,7 @@ import type {
   BenchmarkTrial,
   HistoricalBenchmarksResponse,
 } from './types/protocol';
+import type { ProtocolAmendmentProposal } from './types/amendment';
 
 type HistoricalBenchmarksPayload = BenchmarkTrial[] | HistoricalBenchmarksResponse;
 
@@ -866,7 +867,7 @@ export default function App() {
   );
 
   const handleApplyAmendment = useCallback(
-    async (amendmentId: string) => {
+    async (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => {
       if (!protocol) return;
       const updatedProtocol = await apiFetchJson<ClinicalProtocol>('/api/v1/optimizer/apply-amendment', {
         method: 'POST',
@@ -874,6 +875,7 @@ export default function App() {
         body: JSON.stringify({
           protocol,
           amendment_id: amendmentId,
+          ...(approvedProposal ? { approved_proposal: approvedProposal } : {}),
         }),
         onUnauthorized: handleSessionExpired,
       });

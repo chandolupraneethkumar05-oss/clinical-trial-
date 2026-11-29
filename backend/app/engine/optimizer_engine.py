@@ -8,11 +8,23 @@ Zero hardcoded cost or demographic percentages are returned.
 from __future__ import annotations
 
 import copy
-from app.models.protocol import ClinicalTrialProtocol
+import math
+from datetime import datetime, timezone
+from typing import Any, Optional
+from app.models.protocol import ClinicalTrialProtocol, StructuredCriterion
+from app.models.patient import CohortFilterCriteria
 from app.models.amendment import ProtocolAmendmentProposal
 from app.engine.burden_scorer import burden_engine
 from app.engine.cohort_simulator import cohort_engine
 from app.engine.eligibility import normalize_filter_criteria
+
+
+class AmendmentNotFoundError(ValueError):
+    """Raised when a requested amendment ID does not match an applicable proposal."""
+
+
+class AmendmentValidationError(ValueError):
+    """Raised when an amendment proposal lacks valid explicit clinical thresholds or fails validation."""
 
 
 def _simulate_count(filters: dict) -> int:
@@ -332,73 +344,247 @@ class ProtocolOptimizationAdvisor:
         return proposals
 
     def apply_amendment_to_protocol(
-        self, protocol: ClinicalTrialProtocol, amendment_id: str
+        self,
+        protocol: ClinicalTrialProtocol,
+        amendment_id: str,
+        approved_proposal: Optional[ProtocolAmendmentProposal] = None,
+        applied_by: Optional[str] = None,
+        applied_by_role: Optional[str] = None,
+        human_approved: bool = False,
+        reviewer_id: Optional[str] = None,
+        reviewer_name: Optional[str] = None,
+        reviewer_role: Optional[str] = None,
+        proposal_source: Optional[str] = None,
     ) -> ClinicalTrialProtocol:
         """
-        Applies the selected amendment directly to the protocol, mutating clauses,
-        structured filters, Schedule of Assessments, and recalculating Tufts PBI.
+        Applies an explicit approved amendment proposal (or validated AI proposal) to the protocol,
+        strictly reading thresholds from the proposal without inventing clinical defaults, keeping
+        criteria in NEEDS_REVIEW / AI_EXTRACTED unless explicitly human-approved with reviewer identity
+        and timestamp, and recording amendment provenance & history.
         """
-        proposals = self.generate_amendments(protocol)
-        target = next((p for p in proposals if p.amendment_id == amendment_id), None)
-        if not target:
-            raise ValueError(
-                f"Amendment '{amendment_id}' is not applicable or does not exist for protocol '{protocol.protocol_id}'."
+        if approved_proposal is not None:
+            if approved_proposal.amendment_id != amendment_id:
+                raise AmendmentValidationError(
+                    f"Approved proposal amendment_id '{approved_proposal.amendment_id}' "
+                    f"does not match requested amendment_id '{amendment_id}'."
+                )
+            target = approved_proposal
+            resolved_source = proposal_source or "APPROVED_PROPOSAL"
+        else:
+            proposals = self.generate_amendments(protocol)
+            target = next((p for p in proposals if p.amendment_id == amendment_id), None)
+            if not target:
+                raise AmendmentNotFoundError(
+                    f"Amendment '{amendment_id}' is not applicable or does not exist for protocol '{protocol.protocol_id}'."
+                )
+            resolved_source = proposal_source or "AI_OPTIMIZER_PROPOSAL"
+
+        proposed_clause = (target.proposed_clause or "").strip()
+        mutations = copy.deepcopy(target.filter_mutations) if target.filter_mutations is not None else {}
+        if not isinstance(mutations, dict):
+            raise AmendmentValidationError("Amendment proposal filter_mutations must be a mapping.")
+
+        allowed_filter_fields = set(CohortFilterCriteria.model_fields.keys())
+        unknown_mutation_keys = [k for k in mutations if k not in allowed_filter_fields]
+        if unknown_mutation_keys:
+            raise AmendmentValidationError(
+                f"Amendment proposal contains unsupported filter mutation field(s): {', '.join(unknown_mutation_keys)}."
             )
 
-        updated_protocol = copy.deepcopy(protocol)
+        merged_filters = copy.deepcopy(dict(protocol.eligibility.structured_filters or {}))
+        for k, v in mutations.items():
+            merged_filters[k] = v
+        filter_candidate = {k: v for k, v in merged_filters.items() if k in allowed_filter_fields}
+        try:
+            CohortFilterCriteria(**filter_candidate)
+        except Exception as exc:
+            raise AmendmentValidationError(f"Invalid amended filter configuration: {exc}") from exc
 
-        if target.filter_mutations:
-            for k, v in target.filter_mutations.items():
-                updated_protocol.eligibility.structured_filters[k] = v
+        validated_egfr: Optional[float] = None
+        egfr_comparator: str = ">="
+        allow_stable_cns: Optional[bool] = None
+        exclude_active_cns: Optional[bool] = None
+        target_week: Optional[int] = None
 
         if target.category == "RENAL_FUNCTION":
+            if not proposed_clause:
+                raise AmendmentValidationError(
+                    "RENAL_FUNCTION amendment requires an explicit non-empty proposed_clause."
+                )
+            if "min_egfr" not in mutations:
+                raise AmendmentValidationError(
+                    "RENAL_FUNCTION amendment requires an explicit numeric 'min_egfr' threshold in filter_mutations."
+                )
+            raw_egfr = mutations.get("min_egfr")
+            if (
+                raw_egfr is None
+                or isinstance(raw_egfr, bool)
+                or not isinstance(raw_egfr, (int, float))
+                or not math.isfinite(float(raw_egfr))
+                or not (10.0 <= float(raw_egfr) <= 150.0)
+            ):
+                raise AmendmentValidationError(
+                    "RENAL_FUNCTION amendment requires a finite numeric 'min_egfr' between 10 and 150 mL/min."
+                )
+            validated_egfr = round(float(raw_egfr), 1)
+            mutations["min_egfr"] = validated_egfr
+            merged_filters["min_egfr"] = validated_egfr
+        elif target.category == "STABLE_CNS":
+            if not proposed_clause:
+                raise AmendmentValidationError(
+                    "STABLE_CNS amendment requires an explicit non-empty proposed_clause."
+                )
+            if "allow_stable_brain_mets" not in mutations or not isinstance(
+                mutations.get("allow_stable_brain_mets"), bool
+            ):
+                raise AmendmentValidationError(
+                    "STABLE_CNS amendment requires an explicit boolean 'allow_stable_brain_mets' in filter_mutations."
+                )
+            allow_stable_cns = bool(mutations["allow_stable_brain_mets"])
+            if "exclude_active_brain_mets" in mutations:
+                if not isinstance(mutations["exclude_active_brain_mets"], bool):
+                    raise AmendmentValidationError(
+                        "STABLE_CNS amendment field 'exclude_active_brain_mets' must be boolean."
+                    )
+                exclude_active_cns = bool(mutations["exclude_active_brain_mets"])
+        elif target.category == "RE_BIOPSY":
+            if not target.procedure_modifications or "target_week" not in target.procedure_modifications:
+                raise AmendmentValidationError(
+                    "RE_BIOPSY amendment requires explicit 'procedure_modifications.target_week'."
+                )
+            raw_wk = target.procedure_modifications.get("target_week")
+            if isinstance(raw_wk, bool) or not isinstance(raw_wk, int):
+                raise AmendmentValidationError("RE_BIOPSY amendment 'target_week' must be an integer week.")
+            target_week = raw_wk
+        elif target.category == "TELEHEALTH_PK":
+            if not proposed_clause:
+                raise AmendmentValidationError(
+                    "TELEHEALTH_PK amendment requires an explicit non-empty proposed_clause."
+                )
+        else:
+            raise AmendmentValidationError(f"Unsupported amendment category '{target.category}'.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        normalized_reviewer_role = (reviewer_role or "").strip().lower()
+        reviewer_identity = (reviewer_id or "").strip() or (reviewer_name or "").strip()
+        authorized_human_approval = (
+            bool(human_approved)
+            and approved_proposal is not None
+            and normalized_reviewer_role in {"doctor", "admin"}
+            and bool(reviewer_identity)
+        )
+
+        applicant_identity = (reviewer_name or applied_by or "").strip() or None
+        applicant_role = (reviewer_role or applied_by_role or "").strip() or None
+
+        def _stamp_criterion_provenance(crit: StructuredCriterion) -> None:
+            crit.conflict_details = None
+            crit.amendment_id = amendment_id
+            crit.proposal_source = resolved_source
+            crit.applied_by = applicant_identity
+            crit.applied_at = now_iso
+            if authorized_human_approval:
+                crit.source_type = "HUMAN_VERIFIED"
+                crit.extraction_method = "human_review"
+                crit.review_status = "VERIFIED"
+                crit.validation_status = "VALIDATED"
+                crit.verified_by = (reviewer_name or reviewer_id or "").strip() or None
+                crit.verified_by_role = reviewer_role
+                crit.verified_at = now_iso
+            else:
+                crit.source_type = "AI_EXTRACTED"
+                crit.extraction_method = "ai_amendment_proposal"
+                crit.review_status = "NEEDS_REVIEW"
+                crit.validation_status = "AI_EXTRACTED"
+                crit.verified_by = None
+                crit.verified_by_role = None
+                crit.verified_at = None
+
+        updated_protocol = copy.deepcopy(protocol)
+        updated_protocol.eligibility.structured_filters = merged_filters
+
+        if target.category == "RENAL_FUNCTION" and validated_egfr is not None:
+            replaced_inc = False
             new_inclusions = []
             for inc in updated_protocol.eligibility.inclusion_criteria:
                 if "renal" in inc.lower() or "egfr" in inc.lower() or "creatinine" in inc.lower():
-                    new_inclusions.append(target.proposed_clause)
+                    new_inclusions.append(proposed_clause)
+                    replaced_inc = True
                 else:
                     new_inclusions.append(inc)
+            if not replaced_inc:
+                new_inclusions.append(proposed_clause)
             updated_protocol.eligibility.inclusion_criteria = new_inclusions
-            for crit in updated_protocol.eligibility.criteria:
-                if crit.criterion_id == "CRIT-EGFR":
-                    crit.criterion_type = "INCLUSION"
-                    crit.threshold = 50.0
-                    crit.comparator = ">="
-                    crit.description = "Adequate renal function: eGFR >= 50 mL/min/1.73m2 (Amended AMD-01)"
-                    crit.source_type = "HUMAN_VERIFIED"
-                    crit.review_status = "VERIFIED"
-                    crit.validation_status = "VALIDATED"
-                    crit.conflict_details = None
 
-        elif target.category == "STABLE_CNS":
+            matched_renal = False
+            for crit in updated_protocol.eligibility.criteria:
+                if crit.criterion_id == "CRIT-EGFR" or crit.clinical_parameter == "egfr_ml_min":
+                    crit.criterion_type = "INCLUSION"
+                    crit.clinical_parameter = "egfr_ml_min"
+                    crit.threshold = validated_egfr
+                    crit.comparator = egfr_comparator
+                    crit.description = f"{proposed_clause} (eGFR >= {validated_egfr:g} mL/min/1.73m2; {amendment_id})"
+                    _stamp_criterion_provenance(crit)
+                    matched_renal = True
+            if not matched_renal:
+                new_crit = StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    criterion_type="INCLUSION",
+                    category="Renal Function",
+                    description=f"{proposed_clause} (eGFR >= {validated_egfr:g} mL/min/1.73m2; {amendment_id})",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=egfr_comparator,
+                    threshold=validated_egfr,
+                    unit="mL/min/1.73m2",
+                )
+                _stamp_criterion_provenance(new_crit)
+                updated_protocol.eligibility.criteria.append(new_crit)
+
+        elif target.category == "STABLE_CNS" and allow_stable_cns is not None:
+            replaced_exc = False
             new_exclusions = []
             for exc in updated_protocol.eligibility.exclusion_criteria:
                 if "cns" in exc.lower() or "brain" in exc.lower():
-                    new_exclusions.append(target.proposed_clause)
+                    new_exclusions.append(proposed_clause)
+                    replaced_exc = True
                 else:
                     new_exclusions.append(exc)
+            if not replaced_exc:
+                new_exclusions.append(proposed_clause)
             updated_protocol.eligibility.exclusion_criteria = new_exclusions
-            for crit in updated_protocol.eligibility.criteria:
-                if crit.criterion_id == "CRIT-CNS":
-                    crit.criterion_type = "EXCLUSION"
-                    crit.threshold = True
-                    crit.comparator = "!="
-                    crit.description = "Untreated/active CNS metastases excluded (stable treated permitted via AMD-03)"
-                    crit.source_type = "HUMAN_VERIFIED"
-                    crit.review_status = "VERIFIED"
-                    crit.validation_status = "VALIDATED"
-                    crit.conflict_details = None
 
-        elif target.category == "RE_BIOPSY":
-            if target.procedure_modifications:
-                target_wk = target.procedure_modifications.get("target_week")
-                for v in updated_protocol.visits:
-                    if v.week_number == target_wk:
-                        v.procedures = [
-                            p
-                            for p in v.procedures
-                            if "biopsy" not in p.name.lower() or "bone marrow" in p.name.lower()
-                        ]
+            matched_cns = False
+            for crit in updated_protocol.eligibility.criteria:
+                if crit.criterion_id == "CRIT-CNS" or crit.clinical_parameter == "has_active_brain_mets":
+                    crit.criterion_type = "EXCLUSION"
+                    crit.clinical_parameter = "has_active_brain_mets"
+                    if exclude_active_cns is not None:
+                        crit.threshold = exclude_active_cns
+                    crit.comparator = "!="
+                    crit.description = f"{proposed_clause} ({amendment_id})"
+                    _stamp_criterion_provenance(crit)
+                    matched_cns = True
+            if not matched_cns:
+                new_crit = StructuredCriterion(
+                    criterion_id="CRIT-CNS",
+                    criterion_type="EXCLUSION",
+                    category="CNS Involvement",
+                    description=f"{proposed_clause} ({amendment_id})",
+                    clinical_parameter="has_active_brain_mets",
+                    comparator="!=",
+                    threshold=exclude_active_cns,
+                )
+                _stamp_criterion_provenance(new_crit)
+                updated_protocol.eligibility.criteria.append(new_crit)
+
+        elif target.category == "RE_BIOPSY" and target_week is not None:
+            for v in updated_protocol.visits:
+                if v.week_number == target_week:
+                    v.procedures = [
+                        p
+                        for p in v.procedures
+                        if "biopsy" not in p.name.lower() or "bone marrow" in p.name.lower()
+                    ]
 
         elif target.category == "TELEHEALTH_PK":
             for v in updated_protocol.visits:
@@ -418,10 +604,35 @@ class ProtocolOptimizationAdvisor:
         updated_protocol.eligibility.has_unverified_criteria = (
             updated_protocol.eligibility.has_conflicting_criteria
             or any(
-                c.review_status in {"NEEDS_REVIEW", "UNEXTRACTED", "AMBIGUOUS"}
+                c.review_status != "VERIFIED" or c.source_type in {"AI_EXTRACTED", "UNKNOWN"}
                 for c in updated_protocol.eligibility.criteria
             )
         )
+
+        if target.category in {"RENAL_FUNCTION", "STABLE_CNS"} and not authorized_human_approval:
+            updated_protocol.eligibility.criteria_verified_by = None
+            updated_protocol.eligibility.criteria_verified_at = None
+
+        updated_protocol.amendment_history = [
+            *list(protocol.amendment_history or []),
+            {
+                "amendment_id": amendment_id,
+                "category": target.category,
+                "title": target.title,
+                "proposed_clause": proposed_clause,
+                "filter_mutations": copy.deepcopy(mutations),
+                "proposal_source": resolved_source,
+                "applied_by": applicant_identity,
+                "applied_by_role": applicant_role,
+                "applied_at": now_iso,
+                "human_approved": authorized_human_approval,
+                "reviewer_id": (reviewer_id or "").strip() or None if authorized_human_approval else None,
+                "reviewer_name": (reviewer_name or "").strip() or None if authorized_human_approval else None,
+                "reviewer_role": reviewer_role if authorized_human_approval else None,
+                "approval_timestamp": now_iso if authorized_human_approval else None,
+                "review_status": "VERIFIED" if authorized_human_approval else "NEEDS_REVIEW",
+            },
+        ]
 
         updated_burden = burden_engine.calculate_protocol_burden(
             updated_protocol.visits,

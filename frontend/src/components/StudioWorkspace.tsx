@@ -9,6 +9,7 @@ import type {
   Procedure
 } from '../types/protocol';
 import type { AuthUser } from '../types/auth';
+import type { ProtocolAmendmentProposal } from '../types/amendment';
 import { apiUrl, extractApiErrorMessage, getStoredAuthToken, parseJsonSafe } from '../lib/api';
 import { ScheduleOfEventsMatrix } from './ScheduleOfEventsMatrix';
 import { BurdenOverviewTab } from './BurdenOverviewTab';
@@ -81,7 +82,7 @@ interface StudioWorkspaceProps {
   onSwitchPersona: () => void;
   onSwitchTemplate: (type: 'nsclc' | 'tnbc' | 'myeloma') => void;
   onUploadFile?: (file: File) => void;
-  onApplyAmendment?: (amendmentId: string) => Promise<void>;
+  onApplyAmendment?: (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => Promise<void>;
   onProtocolUpdated?: (updatedProtocol: ClinicalProtocol) => void | Promise<void>;
   onUnauthorized?: () => void;
   appliedAmendmentIds?: string[];

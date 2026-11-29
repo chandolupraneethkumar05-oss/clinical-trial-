@@ -963,8 +963,6 @@ async def verify_protocol_criteria(
             "UPDATE uploaded_protocols SET data_json = ? WHERE protocol_id = ?",
             (proto.model_dump_json(), proto.protocol_id),
         )
-
-    try:
         from app.api.routes_audit import record_audit_event
         record_audit_event(
             user_id=user.id,
@@ -977,9 +975,8 @@ async def verify_protocol_criteria(
                 f"Investigator {user.name} ({user.role}) verified and saved {len(final_criteria)} "
                 f"eligibility criteria for protocol '{proto.title}' ({proto.protocol_id})."
             ),
+            conn=tx,
         )
-    except Exception:
-        logger.exception("Failed to record audit event for protocol criteria verification")
 
     return proto
 

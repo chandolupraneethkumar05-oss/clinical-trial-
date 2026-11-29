@@ -54,6 +54,28 @@ export interface StructuredCriterion {
   verified_by?: string | null;
   verified_by_role?: string | null;
   verified_at?: string | null;
+  amendment_id?: string | null;
+  proposal_source?: string | null;
+  applied_by?: string | null;
+  applied_at?: string | null;
+}
+
+export interface AmendmentHistoryRecord {
+  amendment_id?: string;
+  category?: string;
+  title?: string;
+  proposed_clause?: string;
+  filter_mutations?: Record<string, any>;
+  proposal_source?: string;
+  applied_by?: string | null;
+  applied_by_role?: string | null;
+  applied_at?: string | null;
+  human_approved?: boolean;
+  reviewer_id?: string | null;
+  reviewer_name?: string | null;
+  reviewer_role?: string | null;
+  approval_timestamp?: string | null;
+  review_status?: string;
 }
 
 export interface ClinicalProtocol {
@@ -91,6 +113,9 @@ export interface ClinicalProtocol {
     | 'heuristic_fallback'
     | string;
   extraction_notes?: string;
+  persistence_status?: 'persisted' | 'session_only_template' | string | null;
+  persisted_to_db?: boolean | null;
+  amendment_history?: AmendmentHistoryRecord[];
 }
 
 export interface FunnelStage {

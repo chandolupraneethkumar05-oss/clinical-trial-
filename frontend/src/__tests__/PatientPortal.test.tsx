@@ -562,4 +562,98 @@ describe('PatientPortal clinical safety, provenance, validation & concurrency', 
       expect(screenCalls).toHaveLength(1);
     });
   });
+
+  it('renders unverified failing criterion as Needs Review amber badge rather than Hard Exclusion and shows match_explanation', async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/patient/screenings') || url.includes('/api/v1/patient/interests')) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      if (url.endsWith('/api/v1/patient/screen-eligibility')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              screening_id: 'SCR-UNVER-FAIL-01',
+              patient_id: TEST_PATIENT_USER.id,
+              data_provenance: 'patient_reported',
+              provenance_verified: false,
+              is_synthetic_data: false,
+              matches: [
+                {
+                  protocol_id: 'PS-EXT-UNVER-01',
+                  title: 'Unverified AI CNS Criterion Study',
+                  indication: 'NSCLC',
+                  phase: 'Phase II',
+                  match_status: 'REQUIRES_REVIEW',
+                  match_status_label: 'Requires Investigator Review (Unverified Criterion Not Met — Not Excluded)',
+                  evaluation_state: 'NEEDS_REVIEW',
+                  eligibility_classification: 'REQUIRES_INVESTIGATOR_REVIEW',
+                  protocol_source_type: 'UPLOADED_PROTOCOL',
+                  is_investigator_verified: false,
+                  match_score_pct: null,
+                  passed_criteria_count: 1,
+                  total_criteria_count: 2,
+                  has_unverified_protocol_criteria: true,
+                  has_conflicting_protocol_criteria: false,
+                  protocol_review_warnings: [
+                    'Unverified criterion failure(s) (CNS Metastasis Status) require investigator verification.',
+                  ],
+                  match_explanation:
+                    'Patient did not meet unverified protocol criterion/criteria (CNS Metastasis Status). Unverified criteria must never establish ineligibility automatically.',
+                  criteria_breakdown: [
+                    {
+                      criterion: 'CNS Metastasis Status',
+                      category: 'Exclusion',
+                      status: 'FAIL',
+                      evaluation_state: 'NEEDS_REVIEW',
+                      passed: false,
+                      patient_value: 'Active CNS metastases',
+                      required_threshold: 'No active CNS metastases',
+                      impact_note: 'UNVERIFIED PROTOCOL CRITERION — REQUIRES INVESTIGATOR REVIEW.',
+                      is_hard_rule: true,
+                      source_type: 'AI_EXTRACTED',
+                      review_status: 'NEEDS_REVIEW',
+                    },
+                  ],
+                  patient_burden_summary: {
+                    pbi_score: 40,
+                    attrition_risk_tier: 'Moderate',
+                    total_study_visits: 6,
+                    study_duration_weeks: 24,
+                    total_clinic_hours: 12,
+                    travel_distance_miles: 10,
+                    telehealth_eligible_visits: 1,
+                  },
+                },
+              ],
+              recruitment_support_summary: 'Review required.',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <PatientPortal
+        user={TEST_PATIENT_USER}
+        onSignOut={vi.fn()}
+        onSwitchPersona={vi.fn()}
+        onOpenAuth={vi.fn()}
+      />
+    );
+
+    fillRequiredClinicalInputs();
+    fireEvent.click(screen.getByRole('button', { name: /Run Eligibility Screening/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Unverified Rule — Needs Review/i)).toBeTruthy();
+      expect(screen.getByText(/Screening Rationale:/i)).toBeTruthy();
+      expect(screen.getByText(/must never establish ineligibility automatically/i)).toBeTruthy();
+      expect(screen.queryByText(/Hard Exclusion/i)).toBeNull();
+      expect(screen.queryByText(/Confirmed Fail/i)).toBeNull();
+    });
+  });
 });

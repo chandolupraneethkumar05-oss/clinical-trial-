@@ -1,13 +1,13 @@
 """
 ProtocolShield Audit Trail & Compliance API Routes
-Maintains an immutable, cryptographically chained SHA-256 event log in DuckDB
-supporting 21 CFR Part 11 and HIPAA audit trail requirements.
+Maintains a tamper-evident, cryptographically chained SHA-256 event log in DuckDB
+for audit trail integrity verification.
 """
 import uuid
 import hashlib
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Any
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field, field_validator
 
@@ -188,76 +188,73 @@ def _seed_audit_logs_if_empty(conn):
         )
 
 
-def record_audit_event(
+def _insert_audit_event_in_conn(
+    conn: Any,
     user_id: str,
     user_name: str,
     user_role: str,
     action: str,
     resource_type: str = "PROTOCOL",
     resource_id: Optional[str] = None,
-    details: str = ""
+    details: str = "",
 ) -> AuditEventModel:
-    """
-    Server-side helper for business actions to append an immutable, cryptographically chained audit event.
-    Executes atomically in a DuckDB transaction with monotonic chain_seq to ensure sequential chain consistency.
-    """
+    """Appends a hash-chained audit event using an existing DuckDB transaction connection."""
     event_id = f"aud-{uuid.uuid4().hex[:8]}"
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     operator = f"{user_name} ({user_role})"
 
-    with db_client.transaction() as conn:
-        _seed_audit_logs_if_empty(conn)
-        last_row = conn.execute(
-            """
-            SELECT verification_hash, COALESCE(chain_seq, 0)
-            FROM audit_logs
-            ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
-            LIMIT 1
-            """
-        ).fetchone()
-        max_seq_row = conn.execute("SELECT COALESCE(MAX(chain_seq), 0) FROM audit_logs").fetchone()
-        count_row = conn.execute("SELECT count(*) FROM audit_logs").fetchone()
+    _seed_audit_logs_if_empty(conn)
+    last_row = conn.execute(
+        """
+        SELECT verification_hash, COALESCE(chain_seq, 0)
+        FROM audit_logs
+        ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    max_seq_row = conn.execute("SELECT COALESCE(MAX(chain_seq), 0) FROM audit_logs").fetchone()
+    count_row = conn.execute("SELECT count(*) FROM audit_logs").fetchone()
 
-        previous_hash = last_row[0] if last_row and last_row[0] else GENESIS_HASH
-        next_seq = max(int(max_seq_row[0] or 0), int(count_row[0] or 0)) + 1
+    previous_hash = last_row[0] if last_row and last_row[0] else GENESIS_HASH
+    next_seq = max(int(max_seq_row[0] or 0), int(count_row[0] or 0)) + 1
 
-        raw_hash = compute_audit_hash(
-            event_id=event_id,
-            timestamp=now_str,
-            user_id=user_id,
-            user_role=user_role,
-            action=action,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            details=details,
-            previous_hash=previous_hash
+    raw_hash = compute_audit_hash(
+        event_id=event_id,
+        timestamp=now_str,
+        user_id=user_id,
+        user_role=user_role,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        details=details,
+        previous_hash=previous_hash
+    )
+    verification_hash = f"SHA256: {raw_hash}"
+
+    conn.execute(
+        """
+        INSERT INTO audit_logs (
+            id, timestamp, user_id, user_name, user_role,
+            action, resource_type, resource_id, details,
+            previous_hash, verification_hash, chain_seq
         )
-        verification_hash = f"SHA256: {raw_hash}"
-
-        conn.execute(
-            """
-            INSERT INTO audit_logs (
-                id, timestamp, user_id, user_name, user_role,
-                action, resource_type, resource_id, details,
-                previous_hash, verification_hash, chain_seq
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event_id,
-                now_str,
-                user_id,
-                operator,
-                user_role,
-                action,
-                resource_type,
-                resource_id,
-                details,
-                previous_hash,
-                verification_hash,
-                next_seq
-            )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event_id,
+            now_str,
+            user_id,
+            operator,
+            user_role,
+            action,
+            resource_type,
+            resource_id,
+            details,
+            previous_hash,
+            verification_hash,
+            next_seq
         )
+    )
 
     return AuditEventModel(
         id=event_id,
@@ -268,6 +265,46 @@ def record_audit_event(
         previous_hash=previous_hash,
         verification_hash=verification_hash
     )
+
+
+def record_audit_event(
+    user_id: str,
+    user_name: str,
+    user_role: str,
+    action: str,
+    resource_type: str = "PROTOCOL",
+    resource_id: Optional[str] = None,
+    details: str = "",
+    conn: Optional[Any] = None,
+) -> AuditEventModel:
+    """
+    Server-side helper for business actions to append a tamper-evident, cryptographically chained audit event.
+    When `conn` is supplied, executes inside the caller's atomic DuckDB transaction; otherwise opens its own
+    atomic DuckDB transaction with monotonic chain_seq to preserve sequential chain consistency.
+    """
+    if conn is not None:
+        return _insert_audit_event_in_conn(
+            conn=conn,
+            user_id=user_id,
+            user_name=user_name,
+            user_role=user_role,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        )
+
+    with db_client.transaction() as tx_conn:
+        return _insert_audit_event_in_conn(
+            conn=tx_conn,
+            user_id=user_id,
+            user_name=user_name,
+            user_role=user_role,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        )
 
 
 @router.get("/logs", response_model=list[AuditEventModel])
@@ -398,7 +435,7 @@ async def create_audit_log(
     current_user: AuthenticatedUser = Depends(require_role(["doctor", "admin"]))
 ):
     """
-    Appends an immutable compliance audit event with cryptographically chained SHA-256 hash.
+    Appends a tamper-evident audit event with cryptographically chained SHA-256 hash.
     Restricted to authenticated staff.
     """
     return record_audit_event(

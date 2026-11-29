@@ -78,6 +78,7 @@ export interface TrialMatch {
   has_unverified_protocol_criteria?: boolean;
   has_conflicting_protocol_criteria?: boolean;
   protocol_review_warnings?: string[];
+  match_explanation?: string;
   criteria_breakdown: CriterionCheck[];
   recruitment_acceleration_opportunity?: string;
   patient_burden_summary: {
@@ -1402,6 +1403,13 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                         </div>
                       </div>
 
+                      {trial.match_explanation && (
+                        <div className="p-3 bg-linen-50 border border-linen-200 rounded-2xl text-xs text-charcoal-800 leading-relaxed">
+                          <span className="font-semibold text-charcoal-900">Screening Rationale: </span>
+                          {trial.match_explanation}
+                        </div>
+                      )}
+
                       {(trial.has_unverified_protocol_criteria ||
                         trial.has_conflicting_protocol_criteria ||
                         (trial.protocol_review_warnings && trial.protocol_review_warnings.length > 0)) && (
@@ -1430,18 +1438,25 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {trial.criteria_breakdown.map((c, idx) => {
                             const status = c.status || (c.passed ? 'PASS' : 'FAIL');
-                            const isPass = status === 'PASS';
-                            const isFail = status === 'FAIL';
-                            const cardStyle = isPass
+                            const isUnverifiedCriterion =
+                              c.evaluation_state === 'NEEDS_REVIEW' ||
+                              (c.review_status !== undefined && c.review_status !== null && c.review_status !== 'VERIFIED');
+                            const isVerifiedPass = status === 'PASS' && !isUnverifiedCriterion;
+                            const isVerifiedFail = status === 'FAIL' && !isUnverifiedCriterion;
+                            const isUnverifiedFail = status === 'FAIL' && isUnverifiedCriterion;
+
+                            const cardStyle = isVerifiedPass
                               ? 'bg-sage-50/50 border-sage-200 text-sage-900'
-                              : isFail
+                              : isVerifiedFail
                               ? 'bg-red-50/70 border-red-200 text-red-900'
                               : 'bg-amber-50/60 border-amber-200 text-amber-900';
 
-                            const statusLabel = isPass
+                            const statusLabel = isVerifiedPass
                               ? 'Confirmed Pass'
-                              : isFail
-                              ? c.is_hard_rule ? 'Hard Exclusion' : 'Confirmed Fail'
+                              : isVerifiedFail
+                              ? c.is_hard_rule ? 'Hard Exclusion (Preliminary)' : 'Confirmed Fail (Preliminary)'
+                              : isUnverifiedFail
+                              ? 'Unverified Rule — Needs Review'
                               : status === 'UNKNOWN'
                               ? 'Unknown / Not Provided'
                               : 'Review Required';
@@ -1451,9 +1466,9 @@ export const PatientPortal: FC<PatientPortalProps> = ({
                                 key={`${c.criterion}-${idx}`}
                                 className={`p-2.5 rounded-xl border text-xs flex items-start space-x-2.5 ${cardStyle}`}
                               >
-                                {isPass ? (
+                                {isVerifiedPass ? (
                                   <CheckCircle2 className="h-4 w-4 text-sage-600 shrink-0 mt-0.5" />
-                                ) : isFail ? (
+                                ) : isVerifiedFail ? (
                                   <XCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
                                 ) : (
                                   <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />

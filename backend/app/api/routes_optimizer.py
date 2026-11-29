@@ -2,11 +2,16 @@
 ProtocolShield AI Clinical Protocol Optimizer API Routes
 """
 import logging
+from typing import Optional
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from app.models.protocol import ClinicalTrialProtocol
 from app.models.amendment import ProtocolAmendmentProposal
-from app.engine.optimizer_engine import protocol_optimizer
+from app.engine.optimizer_engine import (
+    AmendmentNotFoundError,
+    AmendmentValidationError,
+    protocol_optimizer,
+)
 from app.core.security import require_role, AuthenticatedUser
 from app.db.duckdb_client import db_client
 
@@ -17,6 +22,8 @@ logger = logging.getLogger(__name__)
 class ApplyAmendmentRequest(BaseModel):
     protocol: ClinicalTrialProtocol
     amendment_id: str
+    approved_proposal: Optional[ProtocolAmendmentProposal] = None
+    human_approved: bool = False
 
 
 @router.post("/propose-amendments", response_model=list[ProtocolAmendmentProposal])
@@ -50,8 +57,17 @@ async def apply_protocol_amendment(
     Requires doctor or administrator role.
     """
     try:
+        applicant_identity = _user.email or _user.name
         updated_protocol = protocol_optimizer.apply_amendment_to_protocol(
-            payload.protocol, payload.amendment_id
+            payload.protocol,
+            payload.amendment_id,
+            approved_proposal=payload.approved_proposal,
+            applied_by=applicant_identity,
+            applied_by_role=_user.role,
+            human_approved=payload.human_approved,
+            reviewer_id=_user.id if payload.human_approved else None,
+            reviewer_name=applicant_identity if payload.human_approved else None,
+            reviewer_role=_user.role if payload.human_approved else None,
         )
         try:
             with db_client.transaction() as conn:
@@ -60,28 +76,53 @@ async def apply_protocol_amendment(
                     (updated_protocol.protocol_id,),
                 ).fetchone()
                 if exists:
+                    updated_protocol.persistence_status = "persisted"
+                    updated_protocol.persisted_to_db = True
                     conn.execute(
                         "UPDATE uploaded_protocols SET data_json = ? WHERE protocol_id = ?",
                         (updated_protocol.model_dump_json(), updated_protocol.protocol_id),
                     )
-        except Exception:
-            logger.exception("Failed to persist applied amendment for uploaded protocol %s", updated_protocol.protocol_id)
-        try:
-            from app.api.routes_audit import record_audit_event
-            record_audit_event(
-                user_id=_user.id,
-                user_name=_user.name,
-                user_role=_user.role,
-                action="PROTOCOL_AMENDMENT_APPLIED",
-                resource_type="PROTOCOL",
-                resource_id=payload.protocol.protocol_id,
-                details=f"Applied amendment proposal '{payload.amendment_id}' to protocol {payload.protocol.protocol_id} ({payload.protocol.title})."
+                else:
+                    updated_protocol.persistence_status = "session_only_template"
+                    updated_protocol.persisted_to_db = False
+
+                from app.api.routes_audit import record_audit_event
+                latest_entry = (updated_protocol.amendment_history or [{}])[-1]
+                record_audit_event(
+                    user_id=_user.id,
+                    user_name=_user.name,
+                    user_role=_user.role,
+                    action="PROTOCOL_AMENDMENT_APPLIED",
+                    resource_type="PROTOCOL",
+                    resource_id=updated_protocol.protocol_id,
+                    details=(
+                        f"Applied amendment proposal '{payload.amendment_id}' "
+                        f"(source={latest_entry.get('proposal_source')}, "
+                        f"review_status={latest_entry.get('review_status')}, "
+                        f"persistence_status={updated_protocol.persistence_status}) "
+                        f"to protocol {updated_protocol.protocol_id} ({updated_protocol.title})."
+                    ),
+                    conn=conn,
+                )
+        except Exception as db_exc:
+            logger.exception(
+                "Transactional failure applying amendment '%s' for protocol %s",
+                payload.amendment_id,
+                updated_protocol.protocol_id,
             )
-        except Exception:
-            logger.exception("Failed to record audit event for applied amendment")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to persist amendment and audit event to DuckDB; transaction rolled back.",
+            ) from db_exc
         return updated_protocol
-    except ValueError as exc:
+    except AmendmentNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except AmendmentValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("Failed to apply protocol amendment")
         raise HTTPException(status_code=500, detail="An unexpected error occurred applying the protocol amendment.")

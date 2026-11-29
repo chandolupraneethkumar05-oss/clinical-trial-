@@ -5,15 +5,19 @@ transparent provenance, ambiguity flagging, and human verification before clinic
 """
 import json
 import uuid
+from unittest.mock import patch
 import pymupdf as fitz
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.db.duckdb_client import db_client
 from app.engine.pdf_parser import ProtocolPDFParser
 from app.engine.cohort_simulator import CohortSimulationEngine
+from app.engine.optimizer_engine import AmendmentValidationError, protocol_optimizer
 from app.models.patient import CohortFilterCriteria
 from app.models.protocol import ClinicalTrialProtocol, ProtocolEligibilityCriteria, StructuredCriterion
+from app.models.amendment import ProtocolAmendmentProposal
 from app.api.routes_patient import PatientScreeningInput, evaluate_patient_against_protocol
 from app.api.routes_protocol import normalize_uploaded_protocol_record
 
@@ -260,7 +264,7 @@ def test_mandatory_failure_overrides_high_score_and_ai_unverified_blocks_eligibl
     assert res_unverified.match_score_pct is None
     assert res_unverified.has_unverified_protocol_criteria is True
 
-    # 2. Patient failing mandatory hard rule (active CNS mets) even on AI-unverified protocol -> NOT_ELIGIBLE / INELIGIBLE
+    # 2. Patient failing an UNVERIFIED AI CNS rule on unverified protocol -> NEEDS_REVIEW (NEVER INELIGIBLE)
     failing_patient = PatientScreeningInput(
         age=60,
         cancer_stage="Stage IV (Oligometastatic)",
@@ -269,9 +273,72 @@ def test_mandatory_failure_overrides_high_score_and_ai_unverified_blocks_eligibl
         has_active_brain_mets=True,
         has_stable_brain_mets=False,
     )
-    res_fail = evaluate_patient_against_protocol(failing_patient, proto)
-    assert res_fail.match_status == "NOT_ELIGIBLE"
-    assert res_fail.evaluation_state == "INELIGIBLE"
+    res_unverified_fail = evaluate_patient_against_protocol(failing_patient, proto)
+    assert res_unverified_fail.match_status == "REQUIRES_REVIEW"
+    assert res_unverified_fail.evaluation_state == "NEEDS_REVIEW"
+    assert res_unverified_fail.match_score_pct is None
+    assert "unverified" in res_unverified_fail.match_explanation.lower()
+    cns_check = next(c for c in res_unverified_fail.criteria_breakdown if "cns" in c.criterion.lower() or "brain" in c.criterion.lower())
+    assert cns_check.evaluation_state == "NEEDS_REVIEW"
+
+    # 3. Once criteria ARE human-verified, mandatory hard rule failure overrides high score -> NOT_ELIGIBLE / INELIGIBLE
+    verified_proto = ClinicalTrialProtocol(
+        protocol_id="PS-EXT-VERIFIED-TEST-01",
+        title="Verified Uploaded Protocol",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            inclusion_criteria=["Age >= 18", "ECOG <= 1", "eGFR >= 50"],
+            exclusion_criteria=["Active brain metastases excluded"],
+            structured_filters={
+                "min_age": 18,
+                "max_ecog": 1,
+                "min_egfr": 50.0,
+                "exclude_active_brain_mets": True,
+                "allow_stable_brain_mets": True,
+            },
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 50 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=50.0,
+                    source_type="HUMAN_VERIFIED",
+                    extraction_method="human_review",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T10:00:00Z",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-CNS",
+                    criterion_type="EXCLUSION",
+                    description="Active brain metastases excluded",
+                    clinical_parameter="has_active_brain_mets",
+                    comparator="!=",
+                    threshold=True,
+                    source_type="HUMAN_VERIFIED",
+                    extraction_method="human_review",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T10:00:00Z",
+                ),
+            ],
+            has_unverified_criteria=False,
+            criteria_verified_by="elena.vance@novartis.com",
+            criteria_verified_at="2026-11-29T10:00:00Z",
+        ),
+        extraction_status="human_verified",
+    )
+    res_verified_fail = evaluate_patient_against_protocol(failing_patient, verified_proto)
+    assert res_verified_fail.match_status == "NOT_ELIGIBLE"
+    assert res_verified_fail.evaluation_state == "INELIGIBLE"
+    assert "preliminary" in res_verified_fail.match_explanation.lower()
+    assert "not a final investigator decision" in res_verified_fail.match_explanation.lower()
 
 
 # ── 5. Legacy DuckDB Migration Compatibility ─────────────────────────────────
@@ -430,7 +497,6 @@ def test_full_end_to_end_upload_human_verification_screening_audit_and_export():
         with db_client.transaction() as tx:
             tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
 
-
 # ── 7. Final Hardening Fixes: ECOG Phrase, Unmarked SoA, Adolescent Age, Patch Remove & Optimizer Persist
 
 def test_ecog_phrase_0_or_1_and_exclusion_ge2_no_false_conflict():
@@ -512,7 +578,6 @@ def test_pediatric_patient_age_screening_and_remove_patch_without_filter_key():
         with db_client.transaction() as tx:
             tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
 
-
 def test_optimizer_amendment_persists_back_to_uploaded_protocol_in_duckdb():
     doc_tok = _signin("elena.vance@novartis.com", "Novartis2026!")
     doc_headers = {"Authorization": f"Bearer {doc_tok}"}
@@ -550,3 +615,544 @@ def test_optimizer_amendment_persists_back_to_uploaded_protocol_in_duckdb():
     finally:
         with db_client.transaction() as tx:
             tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
+
+
+# ── 8. API Screening Safety Precedence With Unverified vs Verified Criteria ──
+
+def _insert_temp_uploaded_protocol(proto: ClinicalTrialProtocol) -> None:
+    with db_client.transaction() as tx:
+        tx.execute(
+            "DELETE FROM uploaded_protocols WHERE protocol_id = ?",
+            (proto.protocol_id,),
+        )
+        tx.execute(
+            """
+            INSERT INTO uploaded_protocols (protocol_id, data_json, uploaded_by, uploaded_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            """,
+            (
+                proto.protocol_id,
+                proto.model_dump_json(),
+                "test_suite@protocolshield.ai",
+            ),
+        )
+
+
+def _cleanup_temp_uploaded_protocol(proto_id: str) -> None:
+    with db_client.transaction() as tx:
+        tx.execute("DELETE FROM uploaded_protocols WHERE protocol_id = ?", (proto_id,))
+
+
+def _base_patient_payload(**overrides) -> dict:
+    payload = {
+        "age": 60,
+        "cancer_stage": "Stage IV (Oligometastatic)",
+        "ecog_score": 0,
+        "egfr_ml_min": 80.0,
+        "has_active_brain_mets": False,
+        "has_stable_brain_mets": False,
+        "has_active_autoimmune": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_api_screening_safety_matrix_across_unverified_verified_and_missing_states():
+    pat_tok = _signin("john.miller@patient.org", "Patient2026!")
+    pat_headers = {"Authorization": f"Bearer {pat_tok}"}
+
+    suffix = uuid.uuid4().hex[:6].upper()
+    pids = {
+        "unverified_cns": f"PS-TST-UCNS-{suffix}",
+        "unverified_renal": f"PS-TST-UREN-{suffix}",
+        "verified_mand": f"PS-TST-VMND-{suffix}",
+        "verified_missing": f"PS-TST-VMIS-{suffix}",
+        "mixed_ver_unver": f"PS-TST-MXVU-{suffix}",
+        "conflicting": f"PS-TST-CONF-{suffix}",
+        "empty": f"PS-TST-EMPT-{suffix}",
+    }
+
+    p_unverified_cns = ClinicalTrialProtocol(
+        protocol_id=pids["unverified_cns"],
+        title="Unverified AI CNS Trial",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={"min_egfr": 50.0, "exclude_active_brain_mets": True},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 50 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=50.0,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-CNS",
+                    criterion_type="EXCLUSION",
+                    description="Active brain metastases excluded",
+                    clinical_parameter="has_active_brain_mets",
+                    comparator="!=",
+                    threshold=True,
+                    source_type="AI_EXTRACTED",
+                    extraction_method="gemini_ai",
+                    validation_status="AI_EXTRACTED",
+                    review_status="NEEDS_REVIEW",
+                ),
+            ],
+            has_unverified_criteria=True,
+        ),
+        extraction_status="gemini_structured",
+    )
+
+    p_unverified_renal = ClinicalTrialProtocol(
+        protocol_id=pids["unverified_renal"],
+        title="Unverified AI Renal Trial",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={"min_egfr": 65.0},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 65 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=65.0,
+                    source_type="AI_EXTRACTED",
+                    extraction_method="gemini_ai",
+                    validation_status="AI_EXTRACTED",
+                    review_status="NEEDS_REVIEW",
+                ),
+            ],
+            has_unverified_criteria=True,
+        ),
+        extraction_status="gemini_structured",
+    )
+
+    p_verified_mand = ClinicalTrialProtocol(
+        protocol_id=pids["verified_mand"],
+        title="Verified Mandatory Cutoff Trial",
+        phase="Phase III",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={"min_age": 18, "min_egfr": 75.0},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-AGE",
+                    description="Age >= 18",
+                    clinical_parameter="age",
+                    comparator=">=",
+                    threshold=18,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 75 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=75.0,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+            ],
+            has_unverified_criteria=False,
+            criteria_verified_by="elena.vance@novartis.com",
+            criteria_verified_at="2026-11-29T00:00:00Z",
+        ),
+        extraction_status="human_verified",
+    )
+
+    p_verified_missing = ClinicalTrialProtocol(
+        protocol_id=pids["verified_missing"],
+        title="Verified Missing Info Trial",
+        phase="Phase III",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={"min_egfr": 50.0, "min_anc": 1500.0},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 50 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=50.0,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-ANC",
+                    criterion_type="INCLUSION",
+                    description="Absolute Neutrophil Count >= 1500 /uL",
+                    clinical_parameter="anc_cells_ul",
+                    comparator=">=",
+                    threshold=1500.0,
+                    unit="/uL",
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+            ],
+            has_unverified_criteria=False,
+            criteria_verified_by="elena.vance@novartis.com",
+            criteria_verified_at="2026-11-29T00:00:00Z",
+        ),
+        extraction_status="human_verified",
+    )
+
+    p_mixed = ClinicalTrialProtocol(
+        protocol_id=pids["mixed_ver_unver"],
+        title="Mixed Verified Failure and Unverified Rule Trial",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={"max_ecog": 1, "min_egfr": 50.0},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-ECOG",
+                    description="ECOG <= 1",
+                    clinical_parameter="ecog_score",
+                    comparator="<=",
+                    threshold=1,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 50 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=50.0,
+                    source_type="AI_EXTRACTED",
+                    extraction_method="gemini_ai",
+                    validation_status="AI_EXTRACTED",
+                    review_status="NEEDS_REVIEW",
+                ),
+            ],
+            has_unverified_criteria=True,
+        ),
+        extraction_status="partial_extraction",
+    )
+
+    p_conflicting = ClinicalTrialProtocol(
+        protocol_id=pids["conflicting"],
+        title="Conflicting Criteria Trial",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    criterion_type="CONFLICT",
+                    description="Conflicting renal clearance (eGFR) thresholds detected",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=None,
+                    source_type="PDF_EXTRACTED",
+                    source_page=2,
+                    validation_status="NEEDS_REVIEW",
+                    review_status="AMBIGUOUS",
+                    conflict_details="Conflicting renal eGFR cutoffs detected: 45, 60 mL/min.",
+                ),
+            ],
+            has_conflicting_criteria=True,
+            has_unverified_criteria=True,
+        ),
+        extraction_status="partial_extraction",
+    )
+
+    p_empty = ClinicalTrialProtocol(
+        protocol_id=pids["empty"],
+        title="No Usable Extracted Criteria Trial",
+        phase="Phase I",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(structured_filters={}, criteria=[]),
+        extraction_status="partial_extraction",
+    )
+
+    all_protos = [
+        p_unverified_cns,
+        p_unverified_renal,
+        p_verified_mand,
+        p_verified_missing,
+        p_mixed,
+        p_conflicting,
+        p_empty,
+    ]
+    for pr in all_protos:
+        _insert_temp_uploaded_protocol(pr)
+
+    try:
+        # Run 1: Passes verified eGFR>=50 on unverified_cns while failing unverified CNS;
+        # fails unverified renal (<65), verified renal (<60), and verified ECOG=2
+        resp1 = client.post(
+            "/api/v1/patient/screen-eligibility",
+            headers=pat_headers,
+            json=_base_patient_payload(ecog_score=2, egfr_ml_min=55.0, has_active_brain_mets=True),
+        )
+        assert resp1.status_code == 200, resp1.text
+        matches1 = {m["protocol_id"]: m for m in resp1.json()["matches"]}
+
+        # Case 1: Fails unverified CNS criterion -> MUST NOT be INELIGIBLE
+        m_ucns = matches1[pids["unverified_cns"]]
+        assert m_ucns["match_status"] == "REQUIRES_REVIEW"
+        assert m_ucns["evaluation_state"] == "NEEDS_REVIEW"
+        assert m_ucns["match_score_pct"] is None
+        assert "unverified" in m_ucns["match_explanation"].lower()
+        assert "cannot establish" in m_ucns["match_explanation"].lower() or "never establish" in m_ucns["match_explanation"].lower()
+
+        # Case 2: Fails unverified renal criterion -> MUST NOT be INELIGIBLE
+        m_uren = matches1[pids["unverified_renal"]]
+        assert m_uren["match_status"] == "REQUIRES_REVIEW"
+        assert m_uren["evaluation_state"] == "NEEDS_REVIEW"
+        assert m_uren["match_score_pct"] is None
+        assert "renal" in m_uren["match_explanation"].lower()
+        assert "unverified" in m_uren["match_explanation"].lower()
+
+        # Case 3: Fails verified mandatory criterion -> INELIGIBLE (preliminary)
+        m_vmnd = matches1[pids["verified_mand"]]
+        assert m_vmnd["match_status"] == "NOT_ELIGIBLE"
+        assert m_vmnd["evaluation_state"] == "INELIGIBLE"
+        assert "preliminary" in m_vmnd["match_explanation"].lower()
+        assert "not a final investigator decision" in m_vmnd["match_explanation"].lower()
+
+        # Case 5: Both verified ECOG failure AND unrelated unverified eGFR rule
+        m_mixed = matches1[pids["mixed_ver_unver"]]
+        assert m_mixed["match_status"] == "NOT_ELIGIBLE"
+        assert m_mixed["evaluation_state"] == "INELIGIBLE"
+        assert m_mixed["has_unverified_protocol_criteria"] is True
+        assert "ecog" in m_mixed["match_explanation"].lower()
+        assert "unverified" in m_mixed["match_explanation"].lower()
+
+        # Case 6: Conflicting criteria with empty structured_filters -> NEEDS_REVIEW (not INSUFFICIENT_INFORMATION)
+        m_conf = matches1[pids["conflicting"]]
+        assert m_conf["match_status"] == "REQUIRES_REVIEW"
+        assert m_conf["evaluation_state"] == "NEEDS_REVIEW"
+        assert m_conf["has_conflicting_protocol_criteria"] is True
+        assert "conflict" in m_conf["match_explanation"].lower()
+
+        # Case 7: No usable extracted criteria -> INSUFFICIENT_INFORMATION
+        m_empt = matches1[pids["empty"]]
+        assert m_empt["match_status"] == "REQUIRES_REVIEW"
+        assert m_empt["evaluation_state"] == "INSUFFICIENT_INFORMATION"
+        assert m_empt["match_score_pct"] is None
+        assert "no usable" in m_empt["match_explanation"].lower()
+
+        # Run 2: Passes verified eGFR (85) but missing patient CNS status (None) -> INSUFFICIENT_INFORMATION
+        resp2 = client.post(
+            "/api/v1/patient/screen-eligibility",
+            headers=pat_headers,
+            json=_base_patient_payload(ecog_score=0, egfr_ml_min=85.0, has_active_brain_mets=None),
+        )
+        assert resp2.status_code == 200, resp2.text
+        matches2 = {m["protocol_id"]: m for m in resp2.json()["matches"]}
+        m_vmis = matches2[pids["verified_missing"]]
+        assert m_vmis["match_status"] == "REQUIRES_REVIEW"
+        assert m_vmis["evaluation_state"] == "INSUFFICIENT_INFORMATION"
+        assert m_vmis["match_score_pct"] is None
+        assert "insufficient patient information" in m_vmis["match_explanation"].lower()
+    finally:
+        for pid in pids.values():
+            _cleanup_temp_uploaded_protocol(pid)
+
+
+# ── 8. Amendment Threshold Fidelity, Review Integrity & Atomic Persistence ───
+
+def test_amendment_uses_explicit_proposal_preserves_custom_thresholds_and_requires_human_approval():
+    doc_tok = _signin("elena.vance@novartis.com", "Novartis2026!")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+
+    sample = client.get("/api/v1/protocol/sample").json()
+
+    # 1. Explicit non-default proposal threshold (min_egfr = 45.0) is respected, NOT hardcoded 50.0
+    custom_proposal = ProtocolAmendmentProposal(
+        amendment_id="AMD-01",
+        category="RENAL_FUNCTION",
+        title="Custom Renal Calibration eGFR 45",
+        target_section="Section 4.2.1",
+        current_clause="eGFR >= 60 mL/min",
+        proposed_clause="Adequate renal function defined as eGFR >= 45 mL/min/1.73m2 per clinical pharmacologist review.",
+        clinical_evidence_rationale="Custom explicit threshold test.",
+        regulatory_precedent="FDA Renal Guidance",
+        candidate_yield_lift=5,
+        yield_lift_percentage=5.0,
+        pbi_reduction_points=0.0,
+        estimated_accrual_acceleration_months=1.0,
+        projected_sponsor_cost_savings_usd=0.0,
+        health_equity_diversity_impact="Test impact",
+        safety_guardrail_conditions=["Monitor creatinine"],
+        filter_mutations={"min_egfr": 45.0},
+        is_recommended=True,
+    )
+    resp_custom = client.post(
+        "/api/v1/optimizer/apply-amendment",
+        headers=doc_headers,
+        json={
+            "protocol": sample,
+            "amendment_id": "AMD-01",
+            "approved_proposal": custom_proposal.model_dump(),
+            "human_approved": False,
+        },
+    )
+    assert resp_custom.status_code == 200, resp_custom.text
+    updated = resp_custom.json()
+    assert updated["eligibility"]["structured_filters"]["min_egfr"] == 45.0
+    egfr_crit = next(c for c in updated["eligibility"]["criteria"] if c["criterion_id"] == "CRIT-EGFR")
+    assert egfr_crit["threshold"] == 45.0
+    assert "45" in egfr_crit["description"]
+    # AI/programmatic amendment must NOT auto-mark HUMAN_VERIFIED / VERIFIED / VALIDATED
+    assert egfr_crit["source_type"] == "AI_EXTRACTED"
+    assert egfr_crit["review_status"] == "NEEDS_REVIEW"
+    assert egfr_crit["validation_status"] == "AI_EXTRACTED"
+    assert egfr_crit["verified_by"] is None
+    assert egfr_crit["amendment_id"] == "AMD-01"
+    assert egfr_crit["proposal_source"] == "APPROVED_PROPOSAL"
+    assert updated["persistence_status"] == "session_only_template"
+    assert updated["persisted_to_db"] is False
+
+    # 2. Missing threshold in approved proposal MUST fail validation (422) and preserve original criterion
+    bad_proposal = custom_proposal.model_copy(update={"filter_mutations": {}})
+    resp_invalid = client.post(
+        "/api/v1/optimizer/apply-amendment",
+        headers=doc_headers,
+        json={
+            "protocol": sample,
+            "amendment_id": "AMD-01",
+            "approved_proposal": bad_proposal.model_dump(),
+        },
+    )
+    assert resp_invalid.status_code == 422
+
+    with pytest.raises(AmendmentValidationError):
+        protocol_optimizer.apply_amendment_to_protocol(
+            ClinicalTrialProtocol(**sample),
+            "AMD-01",
+            approved_proposal=custom_proposal.model_copy(update={"filter_mutations": {"min_egfr": -10}}),
+        )
+
+    # 3. Explicit authorized human approval records reviewer identity and approval timestamp
+    resp_approved = client.post(
+        "/api/v1/optimizer/apply-amendment",
+        headers=doc_headers,
+        json={
+            "protocol": sample,
+            "amendment_id": "AMD-01",
+            "approved_proposal": custom_proposal.model_dump(),
+            "human_approved": True,
+        },
+    )
+    assert resp_approved.status_code == 200, resp_approved.text
+    approved_proto = resp_approved.json()
+    approved_crit = next(c for c in approved_proto["eligibility"]["criteria"] if c["criterion_id"] == "CRIT-EGFR")
+    assert approved_crit["source_type"] == "HUMAN_VERIFIED"
+    assert approved_crit["review_status"] == "VERIFIED"
+    assert approved_crit["validation_status"] == "VALIDATED"
+    assert approved_crit["verified_by"] == "elena.vance@novartis.com"
+    assert approved_crit["verified_at"] is not None
+    assert approved_proto["amendment_history"][-1]["human_approved"] is True
+    assert approved_proto["amendment_history"][-1]["approval_timestamp"] is not None
+
+
+def test_amendment_duckdb_persistence_failure_rolls_back_atomically_and_returns_500():
+    doc_tok = _signin("elena.vance@novartis.com", "Novartis2026!")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+
+    proto_id = f"PS-TST-TX-{uuid.uuid4().hex[:6].upper()}"
+    uploaded_proto = ClinicalTrialProtocol(
+        protocol_id=proto_id,
+        title="Transactional Rollback Integrity Study",
+        phase="Phase II",
+        indication="NSCLC",
+        eligibility=ProtocolEligibilityCriteria(
+            inclusion_criteria=["Age >= 18", "eGFR >= 60 mL/min"],
+            exclusion_criteria=["Active brain metastases excluded"],
+            structured_filters={"min_age": 18, "min_egfr": 60.0},
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR",
+                    description="eGFR >= 60 mL/min",
+                    clinical_parameter="egfr_ml_min",
+                    comparator=">=",
+                    threshold=60.0,
+                    source_type="HUMAN_VERIFIED",
+                    validation_status="VALIDATED",
+                    review_status="VERIFIED",
+                    verified_by="elena.vance@novartis.com",
+                    verified_by_role="doctor",
+                    verified_at="2026-11-29T00:00:00Z",
+                ),
+            ],
+        ),
+        extraction_status="human_verified",
+    )
+    _insert_temp_uploaded_protocol(uploaded_proto)
+
+    try:
+        # Simulate audit insert failure INSIDE shared DuckDB transaction after UPDATE uploaded_protocols
+        with patch("app.api.routes_audit.record_audit_event", side_effect=RuntimeError("Simulated DuckDB write error")):
+            fail_resp = client.post(
+                "/api/v1/optimizer/apply-amendment",
+                headers=doc_headers,
+                json={"protocol": uploaded_proto.model_dump(), "amendment_id": "AMD-01"},
+            )
+        assert fail_resp.status_code == 500
+
+        # Protocol in DuckDB must remain unchanged (min_egfr == 60.0, rolled back!)
+        stored_list = client.get("/api/v1/protocol/uploaded", headers=doc_headers).json()
+        stored = next(p for p in stored_list if p["protocol_id"] == proto_id)
+        assert stored["eligibility"]["structured_filters"]["min_egfr"] == 60.0
+
+        # No false success PROTOCOL_AMENDMENT_APPLIED audit event may exist for proto_id
+        with db_client.transaction() as tx:
+            aud_rows = tx.execute(
+                "SELECT action, resource_id FROM audit_logs WHERE resource_id = ? AND action = 'PROTOCOL_AMENDMENT_APPLIED'",
+                (proto_id,),
+            ).fetchall()
+        assert aud_rows == []
+
+        # Audit chain integrity must remain valid
+        verify_resp = client.get("/api/v1/audit/verify", headers=doc_headers)
+        assert verify_resp.status_code == 200 and verify_resp.json()["valid"] is True
+
+        # Subsequent valid amendment succeeds and persists honestly
+        ok_resp = client.post(
+            "/api/v1/optimizer/apply-amendment",
+            headers=doc_headers,
+            json={"protocol": uploaded_proto.model_dump(), "amendment_id": "AMD-01"},
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        ok_body = ok_resp.json()
+        assert ok_body["persistence_status"] == "persisted"
+        assert ok_body["persisted_to_db"] is True
+        assert ok_body["eligibility"]["structured_filters"]["min_egfr"] == 50.0
+        verify_after = client.get("/api/v1/audit/verify", headers=doc_headers)
+        assert verify_after.status_code == 200 and verify_after.json()["valid"] is True
+    finally:
+        _cleanup_temp_uploaded_protocol(proto_id)

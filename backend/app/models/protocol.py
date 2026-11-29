@@ -29,6 +29,10 @@ class StructuredCriterion(BaseModel):
     verified_by: Optional[str] = None
     verified_by_role: Optional[str] = None
     verified_at: Optional[str] = None
+    amendment_id: Optional[str] = None
+    proposal_source: Optional[str] = None
+    applied_by: Optional[str] = None
+    applied_at: Optional[str] = None
     missing_data_behavior: str = "NEEDS_INVESTIGATOR_REVIEW"  # "UNKNOWN" | "NEEDS_INVESTIGATOR_REVIEW"
 
 
@@ -68,6 +72,9 @@ class ClinicalTrialProtocol(BaseModel):
     extracted_page_count: Optional[int] = None
     extraction_status: Optional[str] = Field(
         "extracted",
-        description="Extraction quality: 'extracted' | 'gemini_structured' | 'partial_extraction' | 'ocr_required' | 'extraction_failed' | 'heuristic_fallback' | 'synthetic_demo'",
+        description="Extraction quality: 'extracted' | 'gemini_structured' | 'partial_extraction' | 'ocr_required' | 'extraction_failed' | 'human_verified' | 'heuristic_fallback' | 'synthetic_demo'",
     )
     extraction_notes: Optional[str] = Field(None, description="Diagnostic notes about document parsing")
+    persistence_status: Optional[str] = Field(default=None, description="'persisted' | 'session_only_template' | 'failed'")
+    persisted_to_db: Optional[bool] = Field(default=None, description="Whether latest state was durably written to DuckDB")
+    amendment_history: list[dict[str, Any]] = Field(default_factory=list, description="Traceable applied amendment proposal history")

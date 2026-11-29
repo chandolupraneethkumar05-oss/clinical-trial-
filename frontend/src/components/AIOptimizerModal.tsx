@@ -27,7 +27,7 @@ interface AIOptimizerModalProps {
   isOpen: boolean;
   onClose: () => void;
   protocol: ClinicalProtocol;
-  onApplyAmendment: (amendmentId: string) => Promise<void>;
+  onApplyAmendment: (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => Promise<void>;
   appliedAmendmentIds: string[];
   onUnauthorized?: () => void;
 }
@@ -134,11 +134,12 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
     setExpandedDetails((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleApplySingle = async (id: string) => {
+  const handleApplySingle = async (proposal: ProtocolAmendmentProposal) => {
+    const id = proposal.amendment_id;
     setApplyingId(id);
     setApplyError(null);
     try {
-      await onApplyAmendment(id);
+      await onApplyAmendment(id, proposal);
     } catch (err: unknown) {
       setApplyError(err instanceof Error ? err.message : `Failed to apply amendment ${id}.`);
     } finally {
@@ -152,7 +153,7 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
     try {
       for (const p of proposals) {
         if (!appliedAmendmentIds.includes(p.amendment_id)) {
-          await onApplyAmendment(p.amendment_id);
+          await onApplyAmendment(p.amendment_id, p);
         }
       }
     } catch (err: unknown) {
@@ -340,7 +341,10 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
         {/* ── Proposals Body Scroll Area ─────────────────────────────── */}
         <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5 bg-linen-50">
           {applyError && (
-            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between text-xs text-rose-800">
+            <div
+              role="alert"
+              className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between text-xs text-rose-800"
+            >
               <span>{applyError}</span>
               <button
                 type="button"
@@ -349,6 +353,25 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
               >
                 Dismiss
               </button>
+            </div>
+          )}
+
+          {appliedAmendmentIds.length > 0 && !applyError && (
+            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-950 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900">
+                  {protocol.eligibility?.has_unverified_criteria ? 'NEEDS_REVIEW' : 'APPLIED AMENDMENT'}
+                </span>
+                <span className="font-mono text-[11px] text-charcoal-700">
+                  {protocol.persisted_to_db === true
+                    ? 'Persisted in DuckDB'
+                    : 'Applied to Session (Not Saved to DuckDB — Upload PDF to Persist)'}
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-900 leading-snug">
+                AI-applied eligibility amendments remain <strong>NEEDS_REVIEW</strong> (`AI_EXTRACTED`) until reviewed
+                and explicitly approved by a qualified clinician in Studio → Review &amp; Verify Criteria.
+              </p>
             </div>
           )}
           
@@ -421,7 +444,7 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
                     {/* 1-Click Apply Button */}
                     <div className="flex items-center space-x-2 flex-shrink-0 self-start md:self-center">
                       <button
-                        onClick={() => handleApplySingle(proposal.amendment_id)}
+                        onClick={() => handleApplySingle(proposal)}
                         disabled={isApplied || isBusy}
                         className={`px-4 py-2 text-xs font-semibold rounded-xl transition-all flex items-center space-x-1.5 shadow-2xs ${
                           isApplied
@@ -437,7 +460,7 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
                         ) : isApplied ? (
                           <>
                             <CheckCircle2 className="h-3.5 w-3.5 text-sage-600" />
-                            <span>Applied in DuckDB</span>
+                            <span>{protocol.persisted_to_db === true ? 'Persisted in DuckDB' : 'Applied to Session'}</span>
                           </>
                         ) : (
                           <>
@@ -591,7 +614,7 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
         <div className="p-4 bg-linen-100 border-t border-linen-300 flex items-center justify-between text-xs">
           <div className="flex items-center space-x-2 text-charcoal-500 font-mono text-[11px]">
             <ShieldCheck className="h-3.5 w-3.5 text-sage-600" />
-            <span>All proposed amendments automatically logged to 21 CFR Part 11 Audit Trail</span>
+            <span>Applied amendments recorded to SHA-256 hash-chained Audit Trail</span>
           </div>
 
           <div className="flex items-center space-x-2">

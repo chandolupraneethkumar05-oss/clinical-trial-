@@ -236,7 +236,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
                   label: `Clinical Queue (${pendingScreeningsCount} pending)`,
                   icon: ClipboardCheck,
                 },
-                { id: 'audit', label: `21 CFR Part 11 Ledger (${auditEvents.length})`, icon: Shield },
+                { id: 'audit', label: `Audit Ledger (${auditEvents.length})`, icon: Shield },
               ] as const
             ).map((tab) => {
               const Icon = tab.icon;
@@ -323,7 +323,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
 
               <div className="bg-white border border-linen-300 rounded-2xl p-4 shadow-2xs">
                 <span className="text-[11px] font-mono uppercase tracking-wider text-charcoal-500 block">
-                  21 CFR Part 11 Chain
+                  SHA-256 Hash Chain
                 </span>
                 <div className="mt-2 flex items-center gap-2">
                   {auditVerification?.valid ? (
@@ -810,7 +810,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
           </div>
         )}
 
-        {/* ── Tab 4: 21 CFR Part 11 Cryptographic Audit Ledger ────────────── */}
+        {/* ── Tab 4: Cryptographic SHA-256 Audit Ledger ────────────── */}
         {activeTab === 'audit' && (
           <AuditTrailView
             events={auditEvents}
