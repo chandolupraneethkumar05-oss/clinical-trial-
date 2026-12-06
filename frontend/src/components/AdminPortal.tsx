@@ -81,6 +81,7 @@ interface AdminPortalProps {
   onOpenAuth: () => void;
   onSignOut: () => void;
   onSwitchPersona: () => void;
+  onReplayTour?: () => void;
 }
 
 export const AdminPortal: FC<AdminPortalProps> = ({
@@ -109,6 +110,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
   onOpenAuth,
   onSignOut,
   onSwitchPersona,
+  onReplayTour,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [userSearch, setUserSearch] = useState('');
@@ -196,6 +198,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              data-tour-id="admin-refresh-btn"
               onClick={() => void onRefreshAll()}
               disabled={opsLoading || auditLoading}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-linen-100 border border-linen-300 text-xs font-medium text-charcoal-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
@@ -207,6 +210,7 @@ export const AdminPortal: FC<AdminPortalProps> = ({
 
             <button
               type="button"
+              data-tour-id="admin-studio-btn"
               onClick={onOpenStudioView}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-charcoal-900 hover:bg-charcoal-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
             >
@@ -220,13 +224,17 @@ export const AdminPortal: FC<AdminPortalProps> = ({
               onOpenAuth={onOpenAuth}
               onSignOut={onSignOut}
               onSwitchPersona={onSwitchPersona}
+              onReplayTour={onReplayTour}
             />
           </div>
         </div>
 
         {/* ── Sub-Navigation Ribbon ───────────────────────────────────────── */}
         <div className="border-t border-linen-200 bg-white/80">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center gap-1 overflow-x-auto no-scrollbar">
+          <div
+            data-tour-id="admin-tabs"
+            className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center gap-1 overflow-x-auto no-scrollbar"
+          >
             {(
               [
                 { id: 'overview', label: 'System & Cohort Ops', icon: Server },

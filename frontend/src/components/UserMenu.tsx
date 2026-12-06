@@ -1,13 +1,14 @@
 import { useState, useRef, useEffect } from 'react';
 import type { FC } from 'react';
 import type { AuthUser } from '../types/auth';
-import { User, LogOut, ChevronDown, Shield, Sparkles } from 'lucide-react';
+import { User, LogOut, ChevronDown, Shield, Sparkles, Compass } from 'lucide-react';
 
 interface UserMenuProps {
   user: AuthUser | null;
   onOpenAuth: () => void;
   onSignOut: () => void;
   onSwitchPersona?: () => void;
+  onReplayTour?: () => void;
 }
 
 const ROLE_DISPLAY: Record<string, { label: string; badgeClass: string }> = {
@@ -25,7 +26,7 @@ const ROLE_DISPLAY: Record<string, { label: string; badgeClass: string }> = {
   },
 };
 
-export const UserMenu: FC<UserMenuProps> = ({ user, onOpenAuth, onSignOut, onSwitchPersona }) => {
+export const UserMenu: FC<UserMenuProps> = ({ user, onOpenAuth, onSignOut, onSwitchPersona, onReplayTour }) => {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -111,6 +112,23 @@ export const UserMenu: FC<UserMenuProps> = ({ user, onOpenAuth, onSignOut, onSwi
 
           {/* Menu Actions */}
           <div className="p-1.5 space-y-0.5">
+            {onReplayTour && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsOpen(false);
+                  onReplayTour();
+                }}
+                className="w-full flex items-center space-x-2 px-3 py-2 rounded-xl text-charcoal-700 hover:bg-linen-100 hover:text-charcoal-900 transition-colors text-left cursor-pointer"
+              >
+                <Compass className="h-3.5 w-3.5 text-sage-600" />
+                <span>Replay Feature Tour</span>
+              </button>
+            )}
+
             {onSwitchPersona && (
               <button
                 type="button"

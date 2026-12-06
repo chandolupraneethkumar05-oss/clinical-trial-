@@ -171,7 +171,7 @@ describe('LandingPage live public-overview wiring', () => {
     expect(screen.queryByText(/142 Qualified/i)).toBeNull();
   });
 
-  it('renders backend-driven limits, page counts, query latency, and aligned studio guide tabs', async () => {
+  it('renders backend-driven limits, query latency, case studies, and removes legacy visual tour / video card', async () => {
     const richOverview = {
       ...MOCK_OVERVIEW,
       measured_query_ms: 3.42,
@@ -220,20 +220,14 @@ describe('LandingPage live public-overview wiring', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/3\.42ms Query Latency/i)).toBeTruthy();
+      expect(screen.getByText(/Up to 25MB PDF/i)).toBeTruthy();
       expect(screen.getByText(/Modeled across lung, breast, and hematologic oncology protocols\./i)).toBeTruthy();
     });
 
-    // Open Interactive Tour and inspect Step 1 + Step 2
-    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
-    expect(screen.getByText(/Supports up to 25MB PDF documents/i)).toBeTruthy();
-    expect(screen.getByText('187 pgs')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Visual Tour & Testing Guide/i })).toBeNull();
+    expect(screen.queryByText(/PAGE WALKTHROUGH/i)).toBeNull();
+    expect(screen.queryByText(/VISUAL TESTING GUIDE/i)).toBeNull();
     expect(screen.queryByText('150MB')).toBeNull();
-    expect(screen.queryByText('94 pgs')).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: /^Next Step/i }));
-    expect(screen.getByText('Sensitivity Sandbox')).toBeTruthy();
-    expect(screen.getAllByText(/Schedule of Assessments/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Burden & Equity/i).length).toBeGreaterThanOrEqual(1);
   });
 
   it('rejects invalid payload shapes and prevents fabricated clinical fallbacks when offline or on failed retry', async () => {
@@ -273,14 +267,10 @@ describe('LandingPage live public-overview wiring', () => {
     expect(screen.getByText('SAMPLE PREVIEW (OFFLINE)')).toBeTruthy();
     expect(screen.queryByText(/eGFR < 60 mL\/min/i)).toBeNull();
     expect(screen.queryByText(/ECOG > 1/i)).toBeNull();
-
-    // Visual tour Step 1 should not silently display fake fallback templates when offline
-    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
-    expect(screen.getByText(/Template metadata unavailable while backend telemetry is offline/i)).toBeTruthy();
     expect(screen.queryByText(/148 pgs/i)).toBeNull();
   });
 
-  it('handles empty template catalog and missing threshold strings safely without inventing numbers', async () => {
+  it('handles missing threshold strings safely without inventing numbers', async () => {
     const partialOverview = {
       ...MOCK_OVERVIEW,
       template_summaries: [],
@@ -308,25 +298,16 @@ describe('LandingPage live public-overview wiring', () => {
       expect(screen.getByText('Renal Threshold Unavailable')).toBeTruthy();
       expect(screen.getByText('ECOG Filter Unavailable')).toBeTruthy();
     });
-
-    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
-    expect(screen.getByText(/No template summaries returned by backend overview/i)).toBeTruthy();
   });
 
-  it('ignores stale out-of-order responses and clears outdated telemetry when Retry fails', async () => {
-    let resolveFirst!: (val: Response) => void;
-    const firstPromise = new Promise<Response>((res) => {
-      resolveFirst = res;
+  it('recovers cleanly via Retry button after backend outage and aborts stale in-flight fetches on unmount', async () => {
+    let resolveStale!: (val: Response) => void;
+    const stalePromise = new Promise<Response>((res) => {
+      resolveStale = res;
     });
-
-    const validNoTemplates = {
-      ...MOCK_OVERVIEW,
-      template_summaries: [],
-    };
 
     const fetchMock = vi
       .fn()
-      .mockReturnValueOnce(firstPromise)
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ detail: 'Temporary error' }), {
           status: 503,
@@ -334,35 +315,40 @@ describe('LandingPage live public-overview wiring', () => {
         })
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify(validNoTemplates), {
+        new Response(JSON.stringify(MOCK_OVERVIEW), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      );
+      )
+      .mockReturnValueOnce(stalePromise);
     vi.stubGlobal('fetch', fetchMock);
 
     render(<LandingPage onLaunchStudio={() => {}} />);
 
-    // First response arrives as validNoTemplates when we trigger retry after initial failure OR simulate valid -> fail:
-    resolveFirst(
-      new Response(JSON.stringify(validNoTemplates), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
+    await waitFor(() => {
+      expect(screen.getByText(/Live backend telemetry offline: Temporary error/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Retry$/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/31\.3 Miles Avg Travel/i)).toBeTruthy();
     });
 
-    // Open Visual Tour Step 1 (empty template_summaries exposes Retry button)
-    fireEvent.click(screen.getByRole('button', { name: /Visual Tour & Testing Guide/i }));
-    fireEvent.click(screen.getByRole('button', { name: /^Retry$/i }));
+    cleanup();
 
-    await waitFor(() => {
-      expect(screen.getByText(/Live backend telemetry offline: Temporary error/i)).toBeTruthy();
-    });
-    // Outdated telemetry cleared after failed Retry
-    expect(screen.queryByText(/31\.3 Miles Avg Travel/i)).toBeNull();
+    // Unmount aborts any pending overview request cleanly
+    const { unmount } = render(<LandingPage onLaunchStudio={() => {}} />);
+    const abortSignal = (fetchMock.mock.calls[2]?.[1] as RequestInit | undefined)?.signal;
+    expect(abortSignal).toBeDefined();
+    unmount();
+    expect(abortSignal?.aborted).toBe(true);
+
+    resolveStale(
+      new Response(JSON.stringify(MOCK_OVERVIEW), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
   });
 });

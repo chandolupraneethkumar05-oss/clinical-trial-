@@ -31,6 +31,7 @@ interface PatientPortalProps {
   onSignOut: () => void;
   onSwitchPersona: () => void;
   onOpenAuth: () => void;
+  onReplayTour?: () => void;
   onSessionExpired?: () => void;
   onBackToLanding?: () => void;
 }
@@ -238,6 +239,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
   onSignOut,
   onSwitchPersona,
   onOpenAuth,
+  onReplayTour,
   onSessionExpired,
   onBackToLanding,
 }) => {
@@ -681,6 +683,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
               onOpenAuth={onOpenAuth}
               onSignOut={onSignOut}
               onSwitchPersona={onSwitchPersona}
+              onReplayTour={onReplayTour}
             />
           </div>
         </div>
@@ -706,6 +709,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
 
             <button
               type="button"
+              data-tour-id="patient-demo-btn"
               onClick={handleToggleDemoMode}
               className={`px-3.5 py-2 rounded-xl text-xs font-semibold font-mono border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 isDemoMode
@@ -746,7 +750,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
           
           {/* Left Column: Patient Profile Form */}
           <div className="lg:col-span-4 space-y-6">
-            <div className="bg-white rounded-3xl border border-linen-300 p-6 shadow-xs space-y-5">
+            <div data-tour-id="patient-form" className="bg-white rounded-3xl border border-linen-300 p-6 shadow-xs space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-linen-200">
                 <div className="flex items-center space-x-2">
                   <Sliders className="h-4 w-4 text-blue-600" />
@@ -1184,6 +1188,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
               {/* Primary Action Button */}
               <button
                 type="button"
+                data-tour-id="patient-screen-btn"
                 onClick={handleRunScreening}
                 disabled={isLoading}
                 className="w-full py-3 px-4 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-colors flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-50"

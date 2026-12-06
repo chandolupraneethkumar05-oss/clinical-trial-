@@ -63,6 +63,22 @@ const AuthModal = lazy(() =>
 const FloatingAIAgent = lazy(() =>
   import('./components/FloatingAIAgent').then((m) => ({ default: m.FloatingAIAgent }))
 );
+import { OnboardingSpotlight } from './components/OnboardingSpotlight';
+
+function onboardingStorageKey(user: AuthUser | null): string | null {
+  if (!user) return null;
+  const role = String(user.role || 'patient').toLowerCase().trim() || 'patient';
+  return `protocolshield_onboarding_done:${user.id}:${role}`;
+}
+
+function readOnboardingDone(storageKey: string | null): boolean {
+  if (!storageKey) return true;
+  try {
+    return localStorage.getItem(storageKey) === '1';
+  } catch {
+    return true;
+  }
+}
 
 interface ParsedRoute {
   view: 'landing' | 'patient' | 'studio' | 'admin';
@@ -200,6 +216,8 @@ export default function App() {
   // ── 4. Modal Overlays ─────────────────────────────────────────────────────
   const [initialResetToken, setInitialResetToken] = useState<string>(() => initialRoute.resetToken);
   const [showUploadModal, setShowUploadModal] = useState<boolean>(false);
+  const [completedTourKeys, setCompletedTourKeys] = useState<Record<string, boolean>>({});
+  const [manualTourKey, setManualTourKey] = useState<string | null>(null);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(() => {
     if (initialRoute.resetToken) return true;
     if (initialRoute.view !== 'landing') {
@@ -1019,6 +1037,37 @@ export default function App() {
     setShowAuthModal(true);
   };
 
+  const activeTourKey = onboardingStorageKey(user);
+  const isWorkspaceReady =
+    viewMode === 'patient' ||
+    viewMode === 'admin' ||
+    (viewMode === 'studio' && !loading && !studioError && Boolean(protocol));
+
+  const isOnboardingOpen = Boolean(
+    user &&
+      activeTourKey &&
+      isWorkspaceReady &&
+      (manualTourKey === activeTourKey ||
+        (!completedTourKeys[activeTourKey] && !readOnboardingDone(activeTourKey)))
+  );
+
+  const handleCompleteOnboarding = useCallback(() => {
+    if (activeTourKey) {
+      try {
+        localStorage.setItem(activeTourKey, '1');
+      } catch {
+        // ignore
+      }
+      setCompletedTourKeys((prev) => ({ ...prev, [activeTourKey]: true }));
+    }
+    setManualTourKey(null);
+  }, [activeTourKey]);
+
+  const handleReplayOnboarding = useCallback(() => {
+    if (!activeTourKey) return;
+    setManualTourKey(activeTourKey);
+  }, [activeTourKey]);
+
   const handleOpenAuth = (
     defaultView: AuthModalView = 'signin',
     preferredRole?: PortalLoginRole
@@ -1065,6 +1114,7 @@ export default function App() {
             onSignOut={handleSignOut}
             onSwitchPersona={() => handleOpenAuth('signin', 'patient')}
             onOpenAuth={() => handleOpenAuth('signin', 'patient')}
+            onReplayTour={handleReplayOnboarding}
             onSessionExpired={handleSessionExpired}
             onBackToLanding={() => navigateTo('landing')}
           />
@@ -1095,6 +1145,7 @@ export default function App() {
             onOpenAuth={() => handleOpenAuth('signin', 'admin')}
             onSignOut={handleSignOut}
             onSwitchPersona={() => handleOpenAuth('signin', 'admin')}
+            onReplayTour={handleReplayOnboarding}
           />
         ) : studioError ? (
           <div className="min-h-screen bg-linen-100 flex items-center justify-center p-4">
@@ -1159,6 +1210,7 @@ export default function App() {
             onOpenAuth={() => handleOpenAuth('signin')}
             onSignOut={handleSignOut}
             onSwitchPersona={() => handleOpenAuth('signin')}
+            onReplayTour={handleReplayOnboarding}
             onSwitchTemplate={handleSwitchTemplate}
             onUploadFile={handleUploadFile}
             onApplyAmendment={handleApplyAmendment}
@@ -1211,7 +1263,17 @@ export default function App() {
             user={user}
             activeView={viewMode}
             activeProtocolTitle={protocol?.title ?? null}
+            suppressWelcomeBubble={isOnboardingOpen}
             onSessionExpired={handleSessionExpired}
+          />
+        )}
+
+        {/* First-Login Feature Spotlight Onboarding Guided by Agent Avatar */}
+        {user && (
+          <OnboardingSpotlight
+            activeView={viewMode}
+            isOpen={isOnboardingOpen}
+            onComplete={handleCompleteOnboarding}
           />
         )}
       </Suspense>

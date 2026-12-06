@@ -80,6 +80,7 @@ interface StudioWorkspaceProps {
   onOpenAuth: () => void;
   onSignOut: () => void;
   onSwitchPersona: () => void;
+  onReplayTour?: () => void;
   onSwitchTemplate: (type: 'nsclc' | 'tnbc' | 'myeloma') => void;
   onUploadFile?: (file: File) => void;
   onApplyAmendment?: (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => Promise<void>;
@@ -124,6 +125,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
   onOpenAuth,
   onSignOut,
   onSwitchPersona,
+  onReplayTour,
   onSwitchTemplate,
   onUploadFile,
   onApplyAmendment,
@@ -422,6 +424,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
             {/* AI Protocol Optimizer Trigger */}
             <button
               type="button"
+              data-tour-id="studio-optimizer"
               onClick={() => setShowOptimizerModal(true)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-gradient-to-r from-terracotta-600 to-amber-600 hover:brightness-110 text-white shadow-2xs transition-all cursor-pointer whitespace-nowrap"
             >
@@ -434,6 +437,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
             {/* Export Feasibility Dossier */}
             <button
               type="button"
+              data-tour-id="studio-export"
               onClick={() => setShowExportModal(true)}
               className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-charcoal-900 hover:bg-charcoal-800 text-white shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -447,13 +451,17 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
               onOpenAuth={onOpenAuth}
               onSignOut={onSignOut}
               onSwitchPersona={onSwitchPersona}
+              onReplayTour={onReplayTour}
             />
           </div>
         </div>
 
         {/* ── Clean Slim Tab Navigation Bar ───────────────────────────────── */}
         <div className="border-t border-linen-200 bg-white/85">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center gap-1 overflow-x-auto no-scrollbar">
+          <div
+            data-tour-id="studio-tabs"
+            className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center gap-1 overflow-x-auto no-scrollbar"
+          >
             <button
               type="button"
               onClick={() => handleSetTab('sandbox')}
@@ -601,6 +609,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
             )}
 
             <div
+              data-tour-id="studio-upload"
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
