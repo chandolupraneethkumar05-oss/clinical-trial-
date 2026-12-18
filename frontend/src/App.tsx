@@ -65,7 +65,15 @@ const FloatingAIAgent = lazy(() =>
 );
 import { OnboardingSpotlight } from './components/OnboardingSpotlight';
 
-function onboardingStorageKey(user: AuthUser | null): string | null {
+function onboardingStorageKey(
+  user: AuthUser | null,
+  activeView: 'landing' | 'patient' | 'studio' | 'admin'
+): string | null {
+  if (activeView === 'landing') {
+    return user
+      ? `protocolshield_onboarding_done:${user.id}:landing`
+      : 'protocolshield_onboarding_done:guest:landing';
+  }
   if (!user) return null;
   const role = String(user.role || 'patient').toLowerCase().trim() || 'patient';
   return `protocolshield_onboarding_done:${user.id}:${role}`;
@@ -1037,17 +1045,30 @@ export default function App() {
     setShowAuthModal(true);
   };
 
-  const activeTourKey = onboardingStorageKey(user);
+  const effectiveTourView: 'landing' | 'patient' | 'studio' | 'admin' =
+    viewMode === 'landing' || !user
+      ? 'landing'
+      : user.role === 'patient'
+        ? 'patient'
+        : user.role === 'admin' && viewMode === 'admin'
+          ? 'admin'
+          : 'studio';
+
+  const activeTourKey = onboardingStorageKey(user, effectiveTourView);
   const isWorkspaceReady =
-    viewMode === 'patient' ||
-    viewMode === 'admin' ||
-    (viewMode === 'studio' && !loading && !studioError && Boolean(protocol));
+    effectiveTourView === 'landing' ||
+    effectiveTourView === 'patient' ||
+    effectiveTourView === 'admin' ||
+    (effectiveTourView === 'studio' && !loading && !studioError && Boolean(protocol));
+
+  const isBlockingModalOpen = Boolean(showAuthModal || showUploadModal || initialResetToken);
+  const isManualReplay = Boolean(activeTourKey && manualTourKey === activeTourKey);
 
   const isOnboardingOpen = Boolean(
-    user &&
-      activeTourKey &&
+    activeTourKey &&
       isWorkspaceReady &&
-      (manualTourKey === activeTourKey ||
+      !isBlockingModalOpen &&
+      (isManualReplay ||
         (!completedTourKeys[activeTourKey] && !readOnboardingDone(activeTourKey)))
   );
 
@@ -1107,6 +1128,7 @@ export default function App() {
             onOpenAuth={() => handleOpenAuth('signin')}
             onSignOut={handleSignOut}
             onSwitchPersona={() => handleOpenAuth('signin')}
+            onReplayTour={handleReplayOnboarding}
           />
         ) : user.role === 'patient' ? (
           <PatientPortal
@@ -1268,14 +1290,13 @@ export default function App() {
           />
         )}
 
-        {/* First-Login Feature Spotlight Onboarding Guided by Agent Avatar */}
-        {user && (
-          <OnboardingSpotlight
-            activeView={viewMode}
-            isOpen={isOnboardingOpen}
-            onComplete={handleCompleteOnboarding}
-          />
-        )}
+        {/* Interactive Onboarding Welcome, Spotlight Guided Tour & Replay System */}
+        <OnboardingSpotlight
+          activeView={effectiveTourView}
+          isOpen={isOnboardingOpen}
+          startDirectly={isManualReplay}
+          onComplete={handleCompleteOnboarding}
+        />
       </Suspense>
     </>
   );
