@@ -1210,7 +1210,7 @@ export const PatientPortal: FC<PatientPortalProps> = ({
           </div>
 
           {/* Right Column: Trial Match Results Cards */}
-          <div className="lg:col-span-8 space-y-6">
+          <div data-tour-id="patient-results" className="lg:col-span-8 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h2 className="font-serif font-bold text-lg text-charcoal-900">

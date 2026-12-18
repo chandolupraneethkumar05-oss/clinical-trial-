@@ -22,7 +22,8 @@ import {
   Award, 
   FileCheck,
   Sparkles,
-  Lock
+  Lock,
+  Compass
 } from 'lucide-react';
 import { 
   ResponsiveContainer, 
@@ -42,6 +43,7 @@ interface LandingPageProps {
   onOpenAuth?: () => void;
   onSignOut?: () => void;
   onSwitchPersona?: () => void;
+  onReplayTour?: () => void;
 }
 
 export const LandingPage: FC<LandingPageProps> = ({ 
@@ -49,7 +51,8 @@ export const LandingPage: FC<LandingPageProps> = ({
   user = null,
   onOpenAuth = () => {},
   onSignOut = () => {},
-  onSwitchPersona = () => {}
+  onSwitchPersona = () => {},
+  onReplayTour
 }) => {
   // Scroll position state for adaptive fixed header and parallax effects
   const [scrollY, setScrollY] = useState<number>(0);
@@ -143,23 +146,23 @@ export const LandingPage: FC<LandingPageProps> = ({
           ? 'bg-linen-100/90 backdrop-blur-md border-b border-linen-300 text-charcoal-900 shadow-xs' 
           : 'bg-charcoal-950/75 backdrop-blur-md border-b border-white/10 text-white'
       }`}>
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 sm:h-20 flex items-center justify-between gap-2">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 sm:h-20 flex items-center justify-between gap-1.5 sm:gap-2">
           <button
             type="button"
             aria-label="ProtocolShield Home"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="flex items-center space-x-1.5 sm:space-x-3 cursor-pointer shrink-0 text-left"
+            className="flex items-center space-x-1.5 sm:space-x-3 cursor-pointer shrink-0 text-left min-w-0"
           >
-            <div className="h-7 w-7 sm:h-10 sm:w-10 rounded-xl bg-terracotta-600 flex items-center justify-center text-white shadow-md ring-1 ring-white/20">
+            <div className="h-7 w-7 sm:h-10 sm:w-10 rounded-xl bg-terracotta-600 flex items-center justify-center text-white shadow-md ring-1 ring-white/20 shrink-0">
               <ShieldCheck className="h-4 w-4 sm:h-5 sm:w-5" />
             </div>
-            <div className="flex items-baseline space-x-1 sm:space-x-1.5">
-              <span className={`font-serif text-base sm:text-2xl font-bold tracking-tight transition-colors ${
+            <div className="flex items-baseline space-x-1 sm:space-x-1.5 min-w-0">
+              <span className={`font-serif text-sm sm:text-2xl font-bold tracking-tight transition-colors truncate ${
                 isLightHeader ? 'text-charcoal-900' : 'text-white'
               }`}>
                 ProtocolShield
               </span>
-              <span className="h-1.5 w-1.5 sm:h-2 sm:w-2 rounded-full bg-terracotta-500" />
+              <span className="h-1.5 w-1.5 sm:h-2 sm:w-2 rounded-full bg-terracotta-500 shrink-0" />
             </div>
           </button>
 
@@ -176,19 +179,39 @@ export const LandingPage: FC<LandingPageProps> = ({
           </nav>
 
           {/* Actions */}
-          <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
-            <UserMenu
-              user={user}
-              onOpenAuth={onOpenAuth}
-              onSignOut={onSignOut}
-              onSwitchPersona={onSwitchPersona}
-            />
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            {onReplayTour && (
+              <button
+                type="button"
+                onClick={onReplayTour}
+                aria-label="Take a Tour"
+                title="Take a Tour"
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                  isLightHeader
+                    ? 'bg-white border-linen-300 hover:bg-linen-100 text-charcoal-800'
+                    : 'bg-white/10 border-white/20 hover:bg-white/20 text-white'
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5 text-terracotta-400 shrink-0" />
+                <span className="sr-only sm:not-sr-only">Take a Tour</span>
+              </button>
+            )}
+
+            <div data-tour-id="landing-auth-menu" className="shrink-0">
+              <UserMenu
+                user={user}
+                onOpenAuth={onOpenAuth}
+                onSignOut={onSignOut}
+                onSwitchPersona={onSwitchPersona}
+                onReplayTour={onReplayTour}
+              />
+            </div>
 
             <button
               type="button"
               aria-label="Launch Studio"
               onClick={onLaunchStudio}
-              className="inline-flex items-center space-x-1.5 sm:space-x-2 px-3 py-2 sm:px-5 sm:py-2.5 rounded-full text-xs font-semibold bg-terracotta-600 hover:bg-terracotta-500 text-white shadow-lg shadow-terracotta-900/30 transition-all duration-200 hover:scale-[1.02] border border-terracotta-500/80 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center space-x-1 sm:space-x-2 px-2.5 py-1.5 sm:px-5 sm:py-2.5 rounded-full text-xs font-semibold bg-terracotta-600 hover:bg-terracotta-500 text-white shadow-lg shadow-terracotta-900/30 transition-all duration-200 hover:scale-[1.02] border border-terracotta-500/80 cursor-pointer whitespace-nowrap"
             >
               <span><span className="hidden sm:inline">Launch </span>Studio</span>
               <ArrowRight className="h-3.5 w-3.5" />
@@ -265,12 +288,24 @@ export const LandingPage: FC<LandingPageProps> = ({
 
               <div className="pt-2 flex flex-wrap items-center gap-3">
                 <button
+                  type="button"
+                  data-tour-id="landing-hero-launch"
                   onClick={onLaunchStudio}
                   className="inline-flex items-center space-x-2 px-7 py-3.5 rounded-full text-sm font-semibold bg-terracotta-600 hover:bg-terracotta-500 text-white shadow-xl shadow-terracotta-950/40 transition-all duration-200 hover:scale-[1.02] cursor-pointer"
                 >
                   <span>Launch Feasibility Studio</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
+                {onReplayTour && (
+                  <button
+                    type="button"
+                    onClick={onReplayTour}
+                    className="inline-flex items-center space-x-2 px-5 py-3.5 rounded-full text-sm font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/20 backdrop-blur-xs transition-all duration-200 cursor-pointer"
+                  >
+                    <Compass className="h-4 w-4 text-terracotta-300" />
+                    <span>Guided Tour</span>
+                  </button>
+                )}
               </div>
           </div>
         </div>
@@ -310,7 +345,7 @@ export const LandingPage: FC<LandingPageProps> = ({
 
         {/* 2. IMPACT SECTION (Matching the 4-Card Editorial Horizontal Row) */}
         <section id="paradox" className="py-20 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto">
-          <div className="max-w-3xl mb-14 space-y-2.5">
+          <div data-tour-id="landing-paradox" className="max-w-3xl mb-14 space-y-2.5">
             <span className="text-xs font-mono font-bold uppercase tracking-widest text-terracotta-600 block">
               WHY TRIAL PROTOCOLS FAIL
             </span>
@@ -444,7 +479,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                 </p>
 
                 {/* Interactive Scenario Selection Buttons */}
-                <div className="space-y-2.5 pt-2">
+                <div data-tour-id="landing-scenarios" className="space-y-2.5 pt-2">
                   <span className="text-[11px] font-mono uppercase tracking-wider text-charcoal-500 font-semibold block">
                     Select Protocol Scenario to Simulate:
                   </span>
@@ -722,7 +757,7 @@ export const LandingPage: FC<LandingPageProps> = ({
               <div className="space-y-5">
                 
                 {/* Realistic Document Card Mockup */}
-                <div className="bg-linen-100 rounded-2xl border border-linen-200 p-4 space-y-3 font-mono text-[11px]">
+                <div data-tour-id="landing-clause-preview" className="bg-linen-100 rounded-2xl border border-linen-200 p-4 space-y-3 font-mono text-[11px]">
                   <div className="flex items-center justify-between pb-2 border-b border-linen-200 text-charcoal-500">
                     <span className="font-bold">
                       {baselineNsclc?.protocol_id ? `${baselineNsclc.protocol_id} PROTOCOL` : 'PROTOCOL CLAUSE PREVIEW'}
@@ -868,7 +903,7 @@ export const LandingPage: FC<LandingPageProps> = ({
                     <span className="text-sage-700">TUFTS WEIGHTED</span>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div data-tour-id="landing-soa-slider" className="space-y-1.5">
                     <div className="flex items-center justify-between text-charcoal-700">
                       <span>Telehealth Migration:</span>
                       <span className="font-bold text-terracotta-600">{telehealthPct}% Virtual</span>

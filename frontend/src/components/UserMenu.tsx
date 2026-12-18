@@ -125,7 +125,7 @@ export const UserMenu: FC<UserMenuProps> = ({ user, onOpenAuth, onSignOut, onSwi
                 className="w-full flex items-center space-x-2 px-3 py-2 rounded-xl text-charcoal-700 hover:bg-linen-100 hover:text-charcoal-900 transition-colors text-left cursor-pointer"
               >
                 <Compass className="h-3.5 w-3.5 text-sage-600" />
-                <span>Replay Feature Tour</span>
+                <span>Take a Tour (Guided Tour)</span>
               </button>
             )}
 

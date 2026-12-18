@@ -551,7 +551,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-4">
         {/* Scrollable Protocol Template & PDF Drop Strip */}
         <div className="bg-white rounded-2xl border border-linen-300 px-4 py-3 shadow-2xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
+          <div data-tour-id="studio-templates" className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] font-mono uppercase tracking-widest text-charcoal-500 mr-1">
               Protocol:
             </span>
