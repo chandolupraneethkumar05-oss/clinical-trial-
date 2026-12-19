@@ -16,7 +16,11 @@ from app.api.routes_protocol import router as protocol_router
 from app.api.routes_cohort import router as cohort_router
 from app.api.routes_benchmark import router as benchmark_router
 from app.api.routes_optimizer import router as optimizer_router
-from app.api.routes_auth import router as auth_router, seed_default_users_if_empty
+from app.api.routes_auth import (
+    router as auth_router,
+    bootstrap_configured_admins,
+    seed_default_users_if_empty,
+)
 from app.api.routes_patient import router as patient_router
 from app.api.routes_audit import router as audit_router
 from app.api.routes_assistant import router as assistant_router
@@ -38,6 +42,9 @@ async def lifespan(app: FastAPI):
     # Startup: Ensure analytical DuckDB database is initialized and seeded
     total_records = seed_database_if_empty(total_patients=10000)
     seed_default_users_if_empty()
+    bootstrapped = bootstrap_configured_admins()
+    if bootstrapped:
+        logger.info("Promoted %d account(s) to admin via BOOTSTRAP_ADMIN_EMAILS.", bootstrapped)
     logger.info("ProtocolShield initialized. DuckDB cohort verified with %d patient records.", total_records)
     yield
     # Shutdown logic if needed

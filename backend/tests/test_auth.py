@@ -395,3 +395,99 @@ def test_demo_credentials_not_present_in_frontend_assets():
         content = open(js_path, encoding="utf-8").read()
         for forbidden in ["IQVIA2026!", "Novartis2026!", "MSKCC2026!", "Patient2026!", "sarah.jenkins@iqvia.com"]:
             assert forbidden not in content, f"Forbidden credential '{forbidden}' leaked in {js_path}"
+
+
+def test_bootstrap_configured_admins_exact_match_and_audit(monkeypatch):
+    from app.api.routes_auth import bootstrap_configured_admins
+    from app.core.config import Settings
+    from app.db.duckdb_client import db_client
+
+    # Verify plain single, comma-separated, JSON array, and empty env var parsing via NoDecode + validator
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAILS", "alice@org.com, bob@org.com")
+    assert Settings().BOOTSTRAP_ADMIN_EMAILS == ["alice@org.com", "bob@org.com"]
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAILS", "solo@org.com")
+    assert Settings().BOOTSTRAP_ADMIN_EMAILS == ["solo@org.com"]
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAILS", '["j1@org.com", "j2@org.com"]')
+    assert Settings().BOOTSTRAP_ADMIN_EMAILS == ["j1@org.com", "j2@org.com"]
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAILS", "")
+    assert Settings().BOOTSTRAP_ADMIN_EMAILS == []
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_EMAILS", raising=False)
+
+    target_email = f"bootstrap.admin.{uuid.uuid4().hex[:6]}@company.org"
+    other_email = f"other.member.{uuid.uuid4().hex[:6]}@company.org"
+
+    reg = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "name": "Org Lead",
+            "email": target_email,
+            "password": "StrongPassword2026!",
+            "organization": "Company Org",
+        },
+    )
+    assert reg.status_code == 200
+    old_patient_token = reg.json()["token"]
+    target_user_id = reg.json()["user"]["id"]
+
+    other_reg = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "name": "Other Member",
+            "email": other_email,
+            "password": "StrongPassword2026!",
+            "organization": "Company Org",
+        },
+    )
+    assert other_reg.status_code == 200
+    other_user_id = other_reg.json()["user"]["id"]
+
+    # Attempting Admin login before bootstrap yields 403 Role mismatch
+    pre_resp = client.post(
+        "/api/v1/auth/signin",
+        json={
+            "email": target_email,
+            "password": "StrongPassword2026!",
+            "expected_role": "admin",
+        },
+    )
+    assert pre_resp.status_code == 403
+    assert "Role mismatch" in pre_resp.json()["detail"]
+
+    # Wildcards, bare domains, and unregistered emails must never promote anyone
+    monkeypatch.setattr(
+        settings,
+        "BOOTSTRAP_ADMIN_EMAILS",
+        ["*", "@company.org", f"missing.{uuid.uuid4().hex[:4]}@company.org", target_email.upper()],
+    )
+    assert bootstrap_configured_admins() == 1
+    # Running again is strictly idempotent
+    assert bootstrap_configured_admins() == 0
+
+    # Old patient JWT is invalidated because token_version incremented
+    me_old = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {old_patient_token}"})
+    assert me_old.status_code == 401
+
+    # Admin portal login now succeeds cleanly for target_email, while other_email remains patient
+    post_resp = client.post(
+        "/api/v1/auth/signin",
+        json={
+            "email": target_email,
+            "password": "StrongPassword2026!",
+            "expected_role": "admin",
+        },
+    )
+    assert post_resp.status_code == 200
+    assert post_resp.json()["user"]["role"] == "admin"
+
+    conn = db_client.get_connection()
+    try:
+        other_role = conn.execute("SELECT role FROM users WHERE id = ?", (other_user_id,)).fetchone()[0]
+        assert other_role == "patient"
+        audit_row = conn.execute(
+            "SELECT action, resource_id FROM audit_logs WHERE action = 'USER_ROLE_BOOTSTRAP_ADMIN' AND resource_id = ?",
+            (target_user_id,),
+        ).fetchone()
+        assert audit_row is not None
+    finally:
+        conn.close()
+

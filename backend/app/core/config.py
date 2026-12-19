@@ -9,9 +9,9 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,10 @@ class Settings(BaseSettings):
     # Google OAuth (optional — email/password login works without this)
     GOOGLE_CLIENT_ID: str = ""
 
+    # Explicit server-side admin bootstrap allowlist (exact registered email addresses, comma-separated or JSON list).
+    # Empty by default. Runs atomically inside the single uvicorn process on startup (no DuckDB lock collision).
+    BOOTSTRAP_ADMIN_EMAILS: Annotated[list[str], NoDecode] = []
+
     # AI Assistant / Protocol Intelligence (optional — server-side only; falls back to verified local glossary if empty)
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash"
@@ -121,7 +125,7 @@ class Settings(BaseSettings):
     # In production, set FRONTEND_URL and/or BACKEND_CORS_ORIGINS via environment variables.
     BACKEND_CORS_ORIGINS: list[str] = list(_DEFAULT_CORS_ORIGINS)
 
-    @field_validator("BACKEND_CORS_ORIGINS", "TRUSTED_PROXIES", "GEMINI_FALLBACK_MODELS", mode="before")
+    @field_validator("BACKEND_CORS_ORIGINS", "TRUSTED_PROXIES", "GEMINI_FALLBACK_MODELS", "BOOTSTRAP_ADMIN_EMAILS", mode="before")
     @classmethod
     def parse_list_setting(cls, v: Any) -> list[str]:
         return _parse_str_list(v)

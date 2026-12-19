@@ -169,6 +169,74 @@ def seed_default_users_if_empty():
             conn.close()
 
 
+def bootstrap_configured_admins() -> int:
+    """
+    Promotes already-registered accounts explicitly listed in BOOTSTRAP_ADMIN_EMAILS
+    to the 'admin' role inside the single-worker DuckDB process at startup.
+    Accepts exact valid email addresses only (no domains/wildcards), bumps token_version,
+    and appends a hash-chained audit entry inside the same atomic transaction.
+    """
+    configured: list[str] = []
+    for raw in settings.BOOTSTRAP_ADMIN_EMAILS:
+        cleaned = str(raw or "").strip().lower()
+        if not cleaned:
+            continue
+        if not _EMAIL_REGEX.match(cleaned):
+            logger.warning(
+                "Ignoring invalid BOOTSTRAP_ADMIN_EMAILS entry (must be an exact email address)."
+            )
+            continue
+        if cleaned not in configured:
+            configured.append(cleaned)
+
+    if not configured:
+        return 0
+
+    from app.api.routes_audit import record_audit_event
+
+    promoted = 0
+    with db_client.transaction() as conn:
+        for email in configured:
+            row = conn.execute(
+                "SELECT id, role FROM users WHERE lower(email) = ?",
+                (email,),
+            ).fetchone()
+            if not row:
+                logger.info(
+                    "BOOTSTRAP_ADMIN_EMAILS entry %s is not registered yet; skipping.",
+                    email,
+                )
+                continue
+            user_id, current_role = row[0], str(row[1] or "").lower().strip()
+            if current_role == ROLE_ADMIN:
+                continue
+            conn.execute(
+                "UPDATE users SET role = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (ROLE_ADMIN, user_id),
+            )
+            record_audit_event(
+                user_id="system-bootstrap",
+                user_name="System Bootstrap",
+                user_role="system",
+                action="USER_ROLE_BOOTSTRAP_ADMIN",
+                resource_type="USER",
+                resource_id=user_id,
+                details=(
+                    f"Server startup promoted {email} ({user_id}) from "
+                    f"{current_role} to {ROLE_ADMIN} via BOOTSTRAP_ADMIN_EMAILS."
+                ),
+                conn=conn,
+            )
+            promoted += 1
+            logger.info(
+                "Bootstrapped admin role for %s (%s) from %s -> admin.",
+                email,
+                user_id,
+                current_role,
+            )
+    return promoted
+
+
 # ── Request / Response Schemas ───────────────────────────────────────────────
 
 class AuthUserResponse(BaseModel):
