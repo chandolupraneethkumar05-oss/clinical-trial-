@@ -108,7 +108,7 @@ def test_assistant_status_and_grounded_local_qna(monkeypatch):
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
 
     # Unauthenticated status hides PII and reports accurate capability flags
-    anon_status = client.get("/api/v1/assistant/status")
+    anon_status = TestClient(app).get("/api/v1/assistant/status")
     assert anon_status.status_code == 200
     anon_data = anon_status.json()
     assert anon_data["mode"] == "local_knowledge_base"
@@ -118,7 +118,7 @@ def test_assistant_status_and_grounded_local_qna(monkeypatch):
     assert "welcome" not in anon_data
 
     # Chat requires authentication
-    unauth_chat = client.post("/api/v1/assistant/chat", json={"message": "What is ECOG?"})
+    unauth_chat = TestClient(app).post("/api/v1/assistant/chat", json={"message": "What is ECOG?"})
     assert unauth_chat.status_code in (401, 403)
 
     pat_email = f"guidepat.{uuid.uuid4().hex[:6]}@patient.org"

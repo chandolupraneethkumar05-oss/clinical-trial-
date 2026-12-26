@@ -694,14 +694,28 @@ async def upload_protocol_pdf(
         parser = ProtocolPDFParser()
         protocol = parser.parse(file_bytes, file.filename)
 
-        # Atomically persist extracted protocol to DuckDB uploaded_protocols table
+        # Atomically persist extracted protocol to DuckDB uploaded_protocols table with owner scoping (S-3)
         with db_client.transaction() as conn:
+            existing_owner_row = conn.execute(
+                "SELECT owner_id FROM uploaded_protocols WHERE protocol_id = ?",
+                (protocol.protocol_id,),
+            ).fetchone()
+            if (
+                existing_owner_row
+                and existing_owner_row[0]
+                and existing_owner_row[0] != _user.id
+                and _user.role != "admin"
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Forbidden: You do not own this uploaded protocol and cannot overwrite it.",
+                )
             conn.execute(
                 """
-                INSERT OR REPLACE INTO uploaded_protocols (protocol_id, data_json, uploaded_by, uploaded_at)
-                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                INSERT OR REPLACE INTO uploaded_protocols (protocol_id, data_json, uploaded_by, owner_id, uploaded_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
-                (protocol.protocol_id, protocol.model_dump_json(), _user.email)
+                (protocol.protocol_id, protocol.model_dump_json(), _user.email, _user.id)
             )
 
         try:
@@ -783,7 +797,7 @@ async def verify_protocol_criteria(
     conn = db_client.get_connection()
     try:
         row = conn.execute(
-            "SELECT data_json FROM uploaded_protocols WHERE protocol_id = ?",
+            "SELECT data_json, owner_id FROM uploaded_protocols WHERE protocol_id = ?",
             (protocol_id,),
         ).fetchone()
     finally:
@@ -795,7 +809,15 @@ async def verify_protocol_criteria(
             detail=f"Uploaded protocol '{protocol_id}' was not found for criteria verification.",
         )
 
+    existing_owner_id = row[1] if len(row) > 1 else None
+    if existing_owner_id and existing_owner_id != user.id and user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only the protocol owner or an administrator may verify or modify these criteria.",
+        )
+
     proto = normalize_uploaded_protocol_record(ClinicalTrialProtocol(**json.loads(row[0])))
+    before_filters_json = json.dumps(proto.eligibility.structured_filters or {}, sort_keys=True)
     now_iso = datetime.now(timezone.utc).isoformat()
     elig = proto.eligibility
 
@@ -986,9 +1008,73 @@ async def verify_protocol_criteria(
                 f"eligibility criteria for protocol '{proto.title}' ({proto.protocol_id})."
             ),
             conn=tx,
+            reason_for_change=(payload.notes.strip()[:500] if payload.notes else "Investigator criteria verification"),
+            before_json=before_filters_json,
+            after_json=json.dumps(proto.eligibility.structured_filters or {}, sort_keys=True),
         )
 
     return proto
+
+
+def _load_protocol_for_export(protocol_id: str) -> ClinicalTrialProtocol:
+    lower_id = protocol_id.strip().lower()
+    if lower_id in SAMPLE_PROTOCOL_MAP:
+        builder = SAMPLE_PROTOCOL_MAP[lower_id]
+        return builder() if callable(builder) else builder
+    for builder in SAMPLE_PROTOCOL_MAP.values():
+        sample_proto = builder() if callable(builder) else builder
+        if sample_proto.protocol_id == protocol_id:
+            return sample_proto
+    conn = db_client.get_connection()
+    try:
+        row = conn.execute(
+            "SELECT data_json FROM uploaded_protocols WHERE protocol_id = ?",
+            (protocol_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Protocol '{protocol_id}' was not found.")
+    return normalize_uploaded_protocol_record(ClinicalTrialProtocol(**json.loads(row[0])))
+
+
+@router.get("/{protocol_id}/export/usdm")
+async def export_protocol_usdm(
+    protocol_id: str,
+    _user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """P3-1: Exports digitized protocol in CDISC USDM v3-aligned JSON format."""
+    from app.interop.standards import export_cdisc_usdm
+    proto = _load_protocol_for_export(protocol_id)
+    return export_cdisc_usdm(proto)
+
+
+@router.get("/{protocol_id}/export/fhir")
+async def export_protocol_fhir(
+    protocol_id: str,
+    _user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """P3-1: Exports digitized protocol as an HL7 FHIR R4 ResearchStudy + Group Bundle."""
+    from app.interop.standards import export_fhir_r4_bundle
+    proto = _load_protocol_for_export(protocol_id)
+    return export_fhir_r4_bundle(proto)
+
+
+@router.get("/{protocol_id}/export/odm")
+async def export_protocol_odm(
+    protocol_id: str,
+    _user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """P3-1: Exports digitized protocol in CDISC ODM v1.3.2-aligned XML format."""
+    from app.interop.standards import export_cdisc_odm_xml
+    proto = _load_protocol_for_export(protocol_id)
+    xml_body = export_cdisc_odm_xml(proto)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", proto.protocol_id)
+    return Response(
+        content=xml_body,
+        media_type="application/xml; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_id}_odm.xml"'},
+    )
 
 
 @router.post("/score-burden", response_model=PatientBurdenBreakdown)

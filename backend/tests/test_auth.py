@@ -165,8 +165,8 @@ def test_get_current_user_me_endpoint():
     assert me_data["user"]["email"] == "elena.vance@novartis.com"
     assert me_data["user"]["role"] in ["doctor", "investigator"]
 
-    # Missing token
-    bad_me = client.get("/api/v1/auth/me")
+    # Missing token (use fresh client without auth cookie)
+    bad_me = TestClient(app).get("/api/v1/auth/me")
     assert bad_me.status_code == 401
 
     # Tampered token

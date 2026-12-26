@@ -588,7 +588,7 @@ def test_retention_extended_duration_zero_cohort_and_admin_user_listing():
     assert over_ret.status_code == 422
 
     # Admin-only user governance listing RBAC & secret hygiene
-    assert client.get("/api/v1/auth/users").status_code == 401
+    assert TestClient(app).get("/api/v1/auth/users").status_code == 401
     assert client.get("/api/v1/auth/users", headers={"Authorization": f"Bearer {pat_tok}"}).status_code == 403
     assert client.get("/api/v1/auth/users", headers={"Authorization": f"Bearer {doc_tok}"}).status_code == 403
 

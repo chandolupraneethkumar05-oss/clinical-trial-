@@ -561,7 +561,7 @@ def test_authorized_investigator_verification_upgrades_status_and_records_audit(
     assert prelim_nsclc["match_status"] == "PRELIMINARY_MATCH"
 
     # 2. Unauthorized verification attempt by patient or unauthenticated user must fail
-    unauth_verify = client.post(f"/api/v1/patient/screenings/{screening_id}/verify", json={})
+    unauth_verify = TestClient(app).post(f"/api/v1/patient/screenings/{screening_id}/verify", json={})
     assert unauth_verify.status_code == 401
     pat_verify = client.post(
         f"/api/v1/patient/screenings/{screening_id}/verify",

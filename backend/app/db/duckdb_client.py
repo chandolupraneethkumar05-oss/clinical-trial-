@@ -168,6 +168,7 @@ class DuckDBClient:
                     organization VARCHAR,
                     provider VARCHAR DEFAULT 'email',
                     token_version INTEGER DEFAULT 1,
+                    google_sub VARCHAR,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -199,13 +200,19 @@ class DuckDBClient:
                     details VARCHAR,
                     previous_hash VARCHAR NOT NULL,
                     verification_hash VARCHAR NOT NULL,
-                    chain_seq BIGINT
+                    chain_seq BIGINT,
+                    ip_address VARCHAR,
+                    reason_for_change VARCHAR,
+                    before_json VARCHAR,
+                    after_json VARCHAR
                 );
 
                 CREATE TABLE IF NOT EXISTS uploaded_protocols (
                     protocol_id VARCHAR PRIMARY KEY,
                     data_json VARCHAR NOT NULL,
                     uploaded_by VARCHAR NOT NULL,
+                    owner_id VARCHAR,
+                    study_id VARCHAR,
                     uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -249,22 +256,23 @@ class DuckDBClient:
                     conn.execute(col_ddl)
                 except Exception:
                     pass
-            try:
-                conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1")
-            except Exception:
-                pass
-            try:
-                conn.execute("ALTER TABLE audit_logs ADD COLUMN previous_hash VARCHAR DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'")
-            except Exception:
-                pass
-            try:
-                conn.execute("ALTER TABLE audit_logs ADD COLUMN verification_hash VARCHAR DEFAULT ''")
-            except Exception:
-                pass
-            try:
-                conn.execute("ALTER TABLE audit_logs ADD COLUMN chain_seq BIGINT")
-            except Exception:
-                pass
+            for col_ddl in (
+                "ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1",
+                "ALTER TABLE users ADD COLUMN google_sub VARCHAR",
+                "ALTER TABLE audit_logs ADD COLUMN previous_hash VARCHAR DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'",
+                "ALTER TABLE audit_logs ADD COLUMN verification_hash VARCHAR DEFAULT ''",
+                "ALTER TABLE audit_logs ADD COLUMN chain_seq BIGINT",
+                "ALTER TABLE audit_logs ADD COLUMN ip_address VARCHAR",
+                "ALTER TABLE audit_logs ADD COLUMN reason_for_change VARCHAR",
+                "ALTER TABLE audit_logs ADD COLUMN before_json VARCHAR",
+                "ALTER TABLE audit_logs ADD COLUMN after_json VARCHAR",
+                "ALTER TABLE uploaded_protocols ADD COLUMN owner_id VARCHAR",
+                "ALTER TABLE uploaded_protocols ADD COLUMN study_id VARCHAR",
+            ):
+                try:
+                    conn.execute(col_ddl)
+                except Exception:
+                    pass
         finally:
             conn.close()
 

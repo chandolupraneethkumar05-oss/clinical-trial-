@@ -3,12 +3,16 @@ ProtocolShield Audit Trail & Compliance API Routes
 Maintains a tamper-evident, cryptographically chained SHA-256 event log in DuckDB
 for audit trail integrity verification.
 """
+import csv
+import io
+import json
 import uuid
 import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Optional, Any
 from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
@@ -223,6 +227,10 @@ def _insert_audit_event_in_conn(
     resource_type: str = "PROTOCOL",
     resource_id: Optional[str] = None,
     details: str = "",
+    ip_address: Optional[str] = None,
+    reason_for_change: Optional[str] = None,
+    before_json: Optional[str] = None,
+    after_json: Optional[str] = None,
 ) -> AuditEventModel:
     """Appends a hash-chained audit event using an existing DuckDB transaction connection."""
     event_id = f"aud-{uuid.uuid4().hex[:8]}"
@@ -262,9 +270,10 @@ def _insert_audit_event_in_conn(
         INSERT INTO audit_logs (
             id, timestamp, user_id, user_name, user_role,
             action, resource_type, resource_id, details,
-            previous_hash, verification_hash, chain_seq
+            previous_hash, verification_hash, chain_seq,
+            ip_address, reason_for_change, before_json, after_json
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             event_id,
@@ -278,7 +287,11 @@ def _insert_audit_event_in_conn(
             details,
             previous_hash,
             verification_hash,
-            next_seq
+            next_seq,
+            ip_address,
+            reason_for_change,
+            before_json,
+            after_json,
         )
     )
 
@@ -302,6 +315,10 @@ def record_audit_event(
     resource_id: Optional[str] = None,
     details: str = "",
     conn: Optional[Any] = None,
+    ip_address: Optional[str] = None,
+    reason_for_change: Optional[str] = None,
+    before_json: Optional[str] = None,
+    after_json: Optional[str] = None,
 ) -> AuditEventModel:
     """
     Server-side helper for business actions to append a tamper-evident, cryptographically chained audit event.
@@ -318,6 +335,10 @@ def record_audit_event(
             resource_type=resource_type,
             resource_id=resource_id,
             details=details,
+            ip_address=ip_address,
+            reason_for_change=reason_for_change,
+            before_json=before_json,
+            after_json=after_json,
         )
 
     with db_client.transaction() as tx_conn:
@@ -330,6 +351,10 @@ def record_audit_event(
             resource_type=resource_type,
             resource_id=resource_id,
             details=details,
+            ip_address=ip_address,
+            reason_for_change=reason_for_change,
+            before_json=before_json,
+            after_json=after_json,
         )
 
 
@@ -502,3 +527,81 @@ async def create_audit_log(
         resource_id=payload.resource_id,
         details=payload.details
     )
+
+
+@router.get("/export")
+async def export_audit_trail(
+    format: str = Query(default="json", pattern="^(json|csv)$"),
+    _user: AuthenticatedUser = Depends(require_role(["doctor", "admin"])),
+):
+    """
+    S-4 / I-11: Exports the cryptographic audit trail as JSON (with export digest)
+    or CSV for compliance review and archival.
+    """
+    conn = db_client.get_connection()
+    try:
+        _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset=False)
+        rows = conn.execute(
+            """
+            SELECT id, CAST(timestamp AS VARCHAR), user_id, user_name, user_role,
+                   action, resource_type, resource_id, details,
+                   previous_hash, verification_hash, ip_address, reason_for_change
+            FROM audit_logs
+            ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    exported_at = datetime.now(timezone.utc).isoformat()
+    records = [
+        {
+            "id": r[0],
+            "timestamp": str(r[1]),
+            "user_id": r[2],
+            "operator": r[3] or "System",
+            "user_role": r[4],
+            "event_type": r[5],
+            "resource_type": r[6],
+            "resource_id": r[7],
+            "details": r[8] or "",
+            "previous_hash": r[9] or GENESIS_HASH,
+            "verification_hash": r[10],
+            "ip_address": r[11],
+            "reason_for_change": r[12],
+        }
+        for r in rows
+    ]
+
+    if format == "csv":
+        buf = io.StringIO()
+        fieldnames = [
+            "id", "timestamp", "user_id", "operator", "user_role", "event_type",
+            "resource_type", "resource_id", "details", "previous_hash",
+            "verification_hash", "ip_address", "reason_for_change",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for rec in records:
+            writer.writerow(rec)
+        content = buf.getvalue()
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="protocolshield_audit_trail.csv"',
+                "X-Export-SHA256": digest,
+                "X-Export-Timestamp": exported_at,
+            },
+        )
+
+    payload_obj = {
+        "exported_at": exported_at,
+        "total_records": len(records),
+        "latest_head_hash": records[-1]["verification_hash"] if records else GENESIS_HASH,
+        "records": records,
+    }
+    raw_json = json.dumps(payload_obj, sort_keys=True)
+    payload_obj["export_sha256"] = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+    return payload_obj

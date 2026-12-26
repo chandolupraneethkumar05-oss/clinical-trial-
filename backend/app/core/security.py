@@ -15,7 +15,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Any
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status, Request
+from fastapi import Depends, HTTPException, status, Request, Response
+from urllib.parse import urlparse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from app.core.config import settings
@@ -122,6 +123,135 @@ class SlidingWindowRateLimiter:
 
 
 rate_limiter = SlidingWindowRateLimiter()
+
+AUTH_COOKIE_NAME = "ps_access_token"
+_UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class AccountLockoutTracker:
+    """
+    S-5: Thread-safe per-account failed-login lockout/backoff tracker.
+    Protects against distributed credential-stuffing attacks across rotating IPs.
+    """
+    def __init__(self, max_failures: int = 10, window_seconds: int = 600, max_entries: int = 10000):
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+        self._max_failures = max(1, max_failures)
+        self._window_seconds = float(max(60, window_seconds))
+        self._max_entries = max(100, max_entries)
+
+    def _prune_key(self, email: str, now: float) -> list[float]:
+        cutoff = now - self._window_seconds
+        recent = [t for t in self._failures.get(email, []) if t > cutoff]
+        if recent:
+            self._failures[email] = recent
+        else:
+            self._failures.pop(email, None)
+        return recent
+
+    def check_locked(self, email: str) -> tuple[bool, int]:
+        key = (email or "").strip().lower()
+        if not key:
+            return False, 0
+        now = time.time()
+        with self._lock:
+            recent = self._prune_key(key, now)
+            if len(recent) >= self._max_failures:
+                retry_after = max(1, int(recent[0] + self._window_seconds - now))
+                return True, retry_after
+            return False, 0
+
+    def record_failure(self, email: str) -> int:
+        key = (email or "").strip().lower()
+        if not key:
+            return 0
+        now = time.time()
+        with self._lock:
+            if key not in self._failures and len(self._failures) >= self._max_entries:
+                oldest = min(self._failures.keys(), key=lambda k: self._failures[k][-1] if self._failures[k] else 0.0)
+                self._failures.pop(oldest, None)
+            recent = self._prune_key(key, now)
+            recent.append(now)
+            self._failures[key] = recent
+            return len(recent)
+
+    def record_success(self, email: str) -> None:
+        key = (email or "").strip().lower()
+        if not key:
+            return
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
+account_lockout = AccountLockoutTracker()
+
+
+def set_auth_cookie(response: Response, token: str) -> None:
+    """S-2: Issues an HttpOnly SameSite=Lax session cookie (Secure in production)."""
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=(settings.ENVIRONMENT.lower().strip() == "production"),
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+    )
+
+
+def clear_auth_cookie(response: Response) -> None:
+    """S-2: Clears the HttpOnly session cookie on logout."""
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        httponly=True,
+        samesite="lax",
+        secure=(settings.ENVIRONMENT.lower().strip() == "production"),
+        path="/",
+    )
+
+
+def _extract_request_token(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> tuple[Optional[str], bool]:
+    """Extracts JWT from Authorization Bearer header or HttpOnly cookie."""
+    if credentials and credentials.credentials:
+        return credentials.credentials, False
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        return cookie_token, True
+    return None, False
+
+
+def _assert_csrf_origin(request: Request) -> None:
+    """
+    CSRF defense for cookie-authenticated unsafe HTTP requests.
+    Checks Origin (or Referer fallback) against allowed CORS origins / request origin.
+    """
+    if request.method.upper() not in _UNSAFE_HTTP_METHODS:
+        return
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    referer = (request.headers.get("referer") or "").strip()
+    source_origin = origin
+    if not source_origin and referer:
+        parsed_ref = urlparse(referer)
+        if parsed_ref.scheme and parsed_ref.netloc:
+            source_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+    if not source_origin:
+        # Non-browser or same-origin test client without Origin/Referer
+        return
+    allowed = {o.strip().rstrip("/") for o in settings.get_cors_origins() if o and o.strip()}
+    req_origin = f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+    allowed.add(req_origin)
+    if source_origin not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-origin cookie-authenticated request blocked by CSRF protection.",
+        )
 
 
 def resolve_client_ip(request: Request) -> str:
@@ -385,16 +515,23 @@ def decode_access_token(token: str) -> dict[str, Any]:
 # ── Dependency Guards: Authentication & RBAC ────────────────────────────────
 
 async def get_current_user_optional(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(oauth2_scheme)
 ) -> Optional[AuthenticatedUser]:
-    """Returns authenticated user if a valid Bearer token is provided and not revoked, or None."""
-    if not credentials or not credentials.credentials:
+    """Returns authenticated user if a valid Bearer token or HttpOnly cookie is provided and not revoked, or None."""
+    token, used_cookie = _extract_request_token(request, credentials)
+    if not token:
         return None
+    if used_cookie:
+        try:
+            _assert_csrf_origin(request)
+        except HTTPException:
+            return None
 
     try:
-        payload = decode_access_token(credentials.credentials)
+        payload = decode_access_token(token)
         jti = payload.get("jti")
-        if is_token_revoked(credentials.credentials, jti):
+        if is_token_revoked(token, jti):
             return None
 
         user_id = payload.get("sub")
@@ -431,19 +568,23 @@ async def get_current_user_optional(
 
 
 async def get_current_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(oauth2_scheme)
 ) -> AuthenticatedUser:
-    """Enforces authentication: requires valid, unrevoked Bearer token with matching session version."""
-    if not credentials or not credentials.credentials:
+    """Enforces authentication: requires valid, unrevoked Bearer token or HttpOnly cookie with matching session version."""
+    token, used_cookie = _extract_request_token(request, credentials)
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required. Please sign in with institutional credentials.",
             headers={"WWW-Authenticate": "Bearer"}
         )
+    if used_cookie:
+        _assert_csrf_origin(request)
 
-    payload = decode_access_token(credentials.credentials)
+    payload = decode_access_token(token)
     jti = payload.get("jti")
-    if is_token_revoked(credentials.credentials, jti):
+    if is_token_revoked(token, jti):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been terminated or logged out. Please authenticate again.",

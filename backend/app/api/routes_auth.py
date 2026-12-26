@@ -3,6 +3,7 @@ ProtocolShield Enterprise Authentication & Identity API Routes
 Implements Bcrypt adaptive password hashing, JWT Bearer tokens,
 role-based access control (RBAC), and 2-step single-use password resets.
 """
+import os
 import re
 import threading
 import uuid
@@ -11,7 +12,7 @@ import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Depends, status, Request
+from fastapi import APIRouter, HTTPException, Depends, status, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, field_validator
@@ -33,7 +34,24 @@ from app.core.security import (
     enforce_rate_limit,
     revoke_token,
     oauth2_scheme,
+    account_lockout,
+    set_auth_cookie,
+    clear_auth_cookie,
+    _extract_request_token,
+    resolve_client_ip,
 )
+
+
+def prune_expired_auth_records() -> None:
+    """I-8: Removes expired rows from token_blacklist and consumed/expired password_resets."""
+    conn = db_client.get_connection()
+    try:
+        conn.execute("DELETE FROM token_blacklist WHERE expires_at < CURRENT_TIMESTAMP")
+        conn.execute("DELETE FROM password_resets WHERE expires_at < CURRENT_TIMESTAMP OR used = TRUE")
+    except Exception:
+        logger.debug("Expired auth token cleanup skipped or unavailable")
+    finally:
+        conn.close()
 
 router = APIRouter(prefix="/auth", tags=["Enterprise Authentication"])
 
@@ -342,7 +360,7 @@ class AuthResponse(BaseModel):
     response_model=AuthResponse,
     dependencies=[Depends(enforce_rate_limit(max_requests=10, window_seconds=60, prefix="auth_signup"))]
 )
-async def signup(payload: SignUpRequest):
+async def signup(payload: SignUpRequest, response: Response):
     """Registers a new user account with Bcrypt password hashing and returns a signed JWT."""
     seed_default_users_if_empty()
 
@@ -386,6 +404,7 @@ async def signup(payload: SignUpRequest):
             "token_version": 1
         })
 
+        set_auth_cookie(response, token)
         return AuthResponse(
             success=True,
             user=user_obj,
@@ -401,13 +420,27 @@ async def signup(payload: SignUpRequest):
     response_model=AuthResponse,
     dependencies=[Depends(enforce_rate_limit(max_requests=10, window_seconds=60, prefix="auth_signin"))]
 )
-async def signin(payload: SignInRequest):
-    """Authenticates credentials against Bcrypt (with legacy SHA-256 upgrade) and returns signed JWT."""
+async def signin(payload: SignInRequest, request: Request, response: Response):
+    """Authenticates credentials against Bcrypt (with legacy SHA-256 upgrade), checks per-account lockout, and issues JWT + HttpOnly cookie."""
     seed_default_users_if_empty()
+    clean_email = payload.email.strip().lower()
+    client_ip = resolve_client_ip(request)
+    enforce_lockout = not (
+        (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("TESTING") == "1")
+        and os.environ.get("LOCKOUT_IN_TESTS") != "1"
+    )
+    if enforce_lockout:
+        locked, retry_after = account_lockout.check_locked(clean_email)
+        if locked:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Account temporarily locked due to repeated failed attempts. Retry in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     conn = db_client.get_connection()
     failed_audit_payload: Optional[tuple[str, str, str, Optional[str], str]] = None
     try:
-        clean_email = payload.email.strip().lower()
         user_row = conn.execute(
             "SELECT id, name, email, password_hash, role, organization, provider, token_version FROM users WHERE lower(email) = ?",
             (clean_email,)
@@ -459,6 +492,8 @@ async def signin(payload: SignInRequest):
                     "token_version": user_token_version
                 })
 
+                account_lockout.record_success(clean_email)
+                set_auth_cookie(response, token)
                 return AuthResponse(
                     success=True,
                     user=user_obj,
@@ -469,6 +504,8 @@ async def signin(payload: SignInRequest):
         conn.close()
 
     if failed_audit_payload is not None:
+        if enforce_lockout:
+            account_lockout.record_failure(clean_email)
         uid, uname, urole, rid, details = failed_audit_payload
         try:
             from app.api.routes_audit import record_audit_event
@@ -480,6 +517,7 @@ async def signin(payload: SignInRequest):
                 resource_type="AUTH",
                 resource_id=rid,
                 details=details,
+                ip_address=client_ip,
             )
         except Exception:
             logger.warning("Failed to record audit event for failed signin")
@@ -639,7 +677,7 @@ async def forgot_password_reset(payload: ForgotPasswordResetRequest):
     response_model=AuthResponse,
     dependencies=[Depends(enforce_rate_limit(max_requests=10, window_seconds=60, prefix="auth_google"))]
 )
-async def google_auth(payload: GoogleSignInRequest):
+async def google_auth(payload: GoogleSignInRequest, response: Response):
     """
     Server-side Google OAuth 2.0 / OIDC ID Token verification.
     Validates token signature, audience, and expiry before creating or authenticating session.
@@ -693,12 +731,22 @@ async def google_auth(payload: GoogleSignInRequest):
     conn = db_client.get_connection()
     try:
         user_row = conn.execute(
-            "SELECT id, name, email, role, organization, token_version FROM users WHERE lower(email) = ?",
+            "SELECT id, name, email, role, organization, token_version, google_sub FROM users WHERE lower(email) = ?",
             (email,)
         ).fetchone()
 
         if user_row:
-            user_id, name, email, role, org, token_ver = user_row
+            user_id, name, email, role, org, token_ver, existing_sub = user_row
+            if existing_sub and existing_sub != google_sub:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This account is linked to a different Google identity."
+                )
+            if not existing_sub:
+                conn.execute(
+                    "UPDATE users SET google_sub = ? WHERE id = ?",
+                    (google_sub, user_id),
+                )
             user_token_version = token_ver or 1
             logger.info("Google OIDC login: existing user user_id=%s", user_id)
         else:
@@ -708,8 +756,8 @@ async def google_auth(payload: GoogleSignInRequest):
             org = "Google Workspace"
             user_token_version = 1
             conn.execute(
-                "INSERT INTO users (id, name, email, password_hash, role, organization, provider, token_version) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
-                (user_id, name, email, "google_oidc_managed", role, org, "google")
+                "INSERT INTO users (id, name, email, password_hash, role, organization, provider, token_version, google_sub) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (user_id, name, email, "google_oidc_managed", role, org, "google", google_sub)
             )
             logger.info("New patient account via Google OIDC: user_id=%s", user_id)
 
@@ -732,6 +780,7 @@ async def google_auth(payload: GoogleSignInRequest):
             "token_version": user_token_version
         })
 
+        set_auth_cookie(response, token)
         return AuthResponse(
             success=True,
             user=user_obj,
@@ -762,15 +811,20 @@ async def get_current_user_profile(user: AuthenticatedUser = Depends(get_current
 
 @router.post("/logout")
 async def logout(
+    request: Request,
+    response: Response,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(oauth2_scheme),
     user: AuthenticatedUser = Depends(get_current_user)
 ):
     """
-    Terminates session for the authenticated caller and commits token
-    to the revocation blacklist to prevent replay or reuse.
+    Terminates session for the authenticated caller, clears the HttpOnly cookie,
+    and commits token to the revocation blacklist to prevent replay or reuse.
     """
-    if credentials and credentials.credentials:
-        revoke_token(credentials.credentials)
+    token, _used_cookie = _extract_request_token(request, credentials)
+    if token:
+        revoke_token(token)
+    clear_auth_cookie(response)
+    prune_expired_auth_records()
 
     return {
         "success": True,

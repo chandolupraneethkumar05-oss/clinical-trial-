@@ -78,6 +78,7 @@ export async function apiFetchJson<T>(
 ): Promise<T> {
   const { onUnauthorized, headers, ...fetchOpts } = options;
   const res = await fetch(apiUrl(path), {
+    credentials: 'include',
     ...fetchOpts,
     headers,
   });

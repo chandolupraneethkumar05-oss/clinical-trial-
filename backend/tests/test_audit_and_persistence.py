@@ -245,7 +245,11 @@ def _create_isolated_audit_conn():
             details VARCHAR,
             previous_hash VARCHAR NOT NULL,
             verification_hash VARCHAR NOT NULL,
-            chain_seq BIGINT
+            chain_seq BIGINT,
+            ip_address VARCHAR,
+            reason_for_change VARCHAR,
+            before_json VARCHAR,
+            after_json VARCHAR
         )
         """
     )

@@ -68,7 +68,7 @@ def test_apply_amendment_renal():
     }
 
     # Verify unauthenticated call is rejected with 401
-    unauth_resp = client.post("/api/v1/optimizer/apply-amendment", json=payload)
+    unauth_resp = TestClient(app).post("/api/v1/optimizer/apply-amendment", json=payload)
     assert unauth_resp.status_code == 401
 
     headers = get_doctor_auth_headers()
@@ -94,7 +94,7 @@ def test_apply_amendment_decentralize_biopsy():
     }
 
     # Verify unauthenticated call is rejected with 401
-    unauth_resp = client.post("/api/v1/optimizer/apply-amendment", json=payload)
+    unauth_resp = TestClient(app).post("/api/v1/optimizer/apply-amendment", json=payload)
     assert unauth_resp.status_code == 401
 
     headers = get_doctor_auth_headers()

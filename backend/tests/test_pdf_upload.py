@@ -206,7 +206,7 @@ def test_export_dossier_pdf_endpoint():
     }
 
     # Unauthenticated -> 401
-    unauth = client.post("/api/v1/protocol/export-dossier", json=payload)
+    unauth = TestClient(app).post("/api/v1/protocol/export-dossier", json=payload)
     assert unauth.status_code == 401
 
     # Patient -> 403

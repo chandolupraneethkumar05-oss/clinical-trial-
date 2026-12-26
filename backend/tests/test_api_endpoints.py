@@ -77,7 +77,7 @@ def test_cohort_funnel_simulation_endpoint():
         "target_biomarker_egfr_negative": True
     }
     # Verify unauthenticated request rejected with 401
-    unauth_resp = client.post("/api/v1/cohort/simulate-funnel", json=payload)
+    unauth_resp = TestClient(app).post("/api/v1/cohort/simulate-funnel", json=payload)
     assert unauth_resp.status_code == 401
 
     # Verify authenticated doctor request succeeds
@@ -93,7 +93,7 @@ def test_cohort_funnel_simulation_endpoint():
 
 def test_historical_benchmarks_endpoint(monkeypatch):
     # Verify unauthenticated request rejected with 401
-    unauth_resp = client.get("/api/v1/benchmark/historical-trials")
+    unauth_resp = TestClient(app).get("/api/v1/benchmark/historical-trials")
     assert unauth_resp.status_code == 401
 
     class _MockResponse:
@@ -207,7 +207,7 @@ def test_historical_benchmarks_upstream_unavailable_honest_error(monkeypatch):
 
 def test_retention_curve_endpoint_get_and_post():
     # Verify unauthenticated rejected with 401
-    unauth_get = client.get("/api/v1/cohort/retention-curve?enrolled_size=400&composite_pbi=62.5")
+    unauth_get = TestClient(app).get("/api/v1/cohort/retention-curve?enrolled_size=400&composite_pbi=62.5")
     assert unauth_get.status_code == 401
 
     # Verify authenticated GET
