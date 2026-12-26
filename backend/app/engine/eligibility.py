@@ -91,6 +91,24 @@ def cancer_type_matches(patient_cancer_type: str, allowed_type: str) -> bool:
     return p_norm == a_norm or a_norm in p_norm or p_norm in a_norm
 
 
+BILIRUBIN_ULN_REFERENCE_MG_DL = 1.2  # Standard adult total bilirubin ULN (mg/dL)
+
+
+def compute_max_total_bilirubin_mg_dl(criteria: CohortFilterCriteria) -> tuple[Optional[float], Optional[str]]:
+    """Returns (max_total_bilirubin_mg_dl, human_readable_threshold_description) identically for both engines."""
+    if criteria.max_total_bilirubin is not None:
+        max_bili = float(criteria.max_total_bilirubin)
+        return max_bili, f"<= {max_bili:.1f} mg/dL"
+    if criteria.max_total_bilirubin_multiplier is not None:
+        mult = float(criteria.max_total_bilirubin_multiplier)
+        max_bili = round(mult * BILIRUBIN_ULN_REFERENCE_MG_DL, 2)
+        return (
+            max_bili,
+            f"<= {max_bili:.2f} mg/dL ({mult:g}x ULN [ref {BILIRUBIN_ULN_REFERENCE_MG_DL} mg/dL])",
+        )
+    return None, None
+
+
 def compute_max_alt_u_l(criteria: CohortFilterCriteria) -> tuple[Optional[float], Optional[str]]:
     """Returns (max_alt_u_l, human_readable_threshold_description) identically for both engines, or (None, None) when unspecified."""
     if criteria.max_alt_u_l is not None:
@@ -131,6 +149,7 @@ class CriterionEvaluation:
     is_hard_rule: bool = False
     is_mandatory: bool = True
     hard_failure_reason: Optional[str] = None
+    clinical_parameter: Optional[str] = None
 
 
 def evaluate_cns_eligibility(
@@ -387,6 +406,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=age_thresh,
                 impact_note="Age not documented in clinical submission. Requires investigator verification.",
+                clinical_parameter="age",
             ))
         else:
             age_ok = (criteria.min_age is None or age >= criteria.min_age) and (
@@ -400,6 +420,7 @@ def evaluate_patient_against_criteria(
                 patient_value=f"{age} years",
                 required_threshold=age_thresh,
                 impact_note="Within approved trial age range." if age_ok else "Outside study age boundary.",
+                clinical_parameter="age",
             ))
 
     # 1b. Primary Cancer Diagnosis (evaluated whenever protocol specifies target disease AND diagnosis is provided)
@@ -419,6 +440,7 @@ def evaluate_patient_against_criteria(
                 else "Histological diagnosis does not match protocol indication."
             ),
             is_mandatory=True,
+            clinical_parameter="cancer_type",
         ))
 
     # 2. Cancer Stage (evaluated ONLY when protocol specifies allowed stages)
@@ -433,6 +455,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=", ".join(allowed_stages) if allowed_stages else "None Allowed",
                 impact_note="Cancer stage unrecorded in profile.",
+                clinical_parameter="cancer_stage",
             ))
         else:
             stage_ok = bool(allowed_stages) and any(stage_matches(cancer_stage, s) for s in allowed_stages)
@@ -444,6 +467,7 @@ def evaluate_patient_against_criteria(
                 patient_value=cancer_stage,
                 required_threshold=", ".join(allowed_stages) if allowed_stages else "None Allowed",
                 impact_note="Matching histological staging." if stage_ok else "Stage mismatch for this specific protocol.",
+                clinical_parameter="cancer_stage",
             ))
 
     # 3. ECOG Performance Status (evaluated ONLY when max_ecog is specified)
@@ -457,6 +481,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=f"ECOG <= {criteria.max_ecog}",
                 impact_note="ECOG functional status unrecorded.",
+                clinical_parameter="ecog_score",
             ))
         else:
             ecog_ok = ecog_score <= criteria.max_ecog
@@ -468,6 +493,7 @@ def evaluate_patient_against_criteria(
                 patient_value=f"ECOG {ecog_score}",
                 required_threshold=f"ECOG <= {criteria.max_ecog}",
                 impact_note="Good functional mobility." if ecog_ok else "Performance fatigue exceeds protocol ceiling.",
+                clinical_parameter="ecog_score",
             ))
 
     # 4. Renal Function (eGFR) (evaluated ONLY when min_egfr is specified)
@@ -482,6 +508,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=f"eGFR >= {criteria.min_egfr:.0f} mL/min",
                 impact_note="Renal clearance (eGFR) unrecorded.",
+                clinical_parameter="egfr_ml_min",
             ))
         else:
             egfr_ok = egfr_ml_min >= criteria.min_egfr
@@ -504,6 +531,7 @@ def evaluate_patient_against_criteria(
                 patient_value=f"{egfr_ml_min:.1f} mL/min",
                 required_threshold=f"eGFR >= {criteria.min_egfr:.0f} mL/min",
                 impact_note=egfr_note,
+                clinical_parameter="egfr_ml_min",
             ))
 
     # 5. Hematology: ANC
@@ -517,6 +545,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=f">= {criteria.min_anc:.0f} /uL",
                 impact_note="Absolute Neutrophil Count unrecorded.",
+                clinical_parameter="anc_cells_ul",
             ))
         else:
             anc_ok = anc >= criteria.min_anc
@@ -528,6 +557,7 @@ def evaluate_patient_against_criteria(
                 patient_value=f"{anc:.0f} /uL",
                 required_threshold=f">= {criteria.min_anc:.0f} /uL",
                 impact_note="Adequate bone marrow reserve." if anc_ok else "Low neutrophil count (neutropenia risk).",
+                clinical_parameter="anc_cells_ul",
             ))
 
     # 6. Hematology: Platelets
@@ -541,6 +571,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=f">= {criteria.min_platelets:.0f} x10^3/uL",
                 impact_note="Platelet count unrecorded.",
+                clinical_parameter="platelets_k_ul",
             ))
         else:
             plat_ok = platelets >= criteria.min_platelets
@@ -556,6 +587,7 @@ def evaluate_patient_against_criteria(
                     if plat_ok
                     else "Thrombocytopenia: Platelet count below protocol cutoff."
                 ),
+                clinical_parameter="platelets_k_ul",
             ))
 
     # 7. Hematology: Hemoglobin
@@ -569,6 +601,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=f">= {criteria.min_hemoglobin:.1f} g/dL",
                 impact_note="Hemoglobin concentration unrecorded.",
+                clinical_parameter="hemoglobin_g_dl",
             ))
         else:
             hb_ok = hemoglobin >= criteria.min_hemoglobin
@@ -584,10 +617,12 @@ def evaluate_patient_against_criteria(
                     if hb_ok
                     else "Anemia: Hemoglobin below safe protocol threshold."
                 ),
+                clinical_parameter="hemoglobin_g_dl",
             ))
 
-    # 8. Hepatic: Total Bilirubin
-    if criteria.max_total_bilirubin is not None:
+    # 8. Hepatic: Total Bilirubin (supports explicit mg/dL or x ULN)
+    max_bili, bili_thresh_desc = compute_max_total_bilirubin_mg_dl(criteria)
+    if max_bili is not None and bili_thresh_desc is not None:
         if total_bilirubin is None:
             checks.append(CriterionEvaluation(
                 criterion="Total Bilirubin",
@@ -595,23 +630,25 @@ def evaluate_patient_against_criteria(
                 status="UNKNOWN",
                 passed=False,
                 patient_value="Unknown / Not Provided",
-                required_threshold=f"<= {criteria.max_total_bilirubin:.1f} mg/dL",
+                required_threshold=bili_thresh_desc,
                 impact_note="Total bilirubin unrecorded.",
+                clinical_parameter="total_bilirubin_mg_dl",
             ))
         else:
-            bili_ok = total_bilirubin <= criteria.max_total_bilirubin
+            bili_ok = total_bilirubin <= max_bili
             checks.append(CriterionEvaluation(
                 criterion="Total Bilirubin",
                 category="HEPATIC_FUNCTION",
                 status="PASS" if bili_ok else "FAIL",
                 passed=bili_ok,
                 patient_value=f"{total_bilirubin:.1f} mg/dL",
-                required_threshold=f"<= {criteria.max_total_bilirubin:.1f} mg/dL",
+                required_threshold=bili_thresh_desc,
                 impact_note=(
                     "Bilirubin clearance within safe limits."
                     if bili_ok
                     else "Hyperbilirubinemia: Hepatic clearance impaired."
                 ),
+                clinical_parameter="total_bilirubin_mg_dl",
             ))
 
     # 9. Hepatic: ALT Transaminase
@@ -626,6 +663,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=alt_thresh_desc,
                 impact_note="Alanine Aminotransferase (ALT) level unrecorded. Requires lab draw.",
+                clinical_parameter="alt_u_l",
             ))
         else:
             alt_ok = alt_u_l <= max_alt
@@ -641,6 +679,7 @@ def evaluate_patient_against_criteria(
                     if alt_ok
                     else "Elevated ALT transaminase exceeds safety threshold."
                 ),
+                clinical_parameter="alt_u_l",
             ))
 
     # 10. Prior Lines of Therapy
@@ -663,6 +702,7 @@ def evaluate_patient_against_criteria(
                 patient_value="Unknown / Not Provided",
                 required_threshold=lines_thresh,
                 impact_note="Prior lines of therapy unrecorded.",
+                clinical_parameter="prior_lines",
             ))
         else:
             lines_ok = (min_lines is None or prior_lines >= min_lines) and (
@@ -682,6 +722,7 @@ def evaluate_patient_against_criteria(
                 patient_value=f"{prior_lines} prior lines",
                 required_threshold=lines_thresh,
                 impact_note=lines_note,
+                clinical_parameter="prior_lines",
             ))
 
     # 11. CNS Metastases (evaluated ONLY when CNS rules are specified by protocol)
@@ -694,6 +735,7 @@ def evaluate_patient_against_criteria(
             exclude_active_brain_mets=excl_active,
             allow_stable_brain_mets=allow_stable,
         )
+        cns_eval.clinical_parameter = "has_active_brain_mets"
         if cns_eval.hard_failure_reason:
             hard_exclusion_failures.append(cns_eval.hard_failure_reason)
         checks.append(cns_eval)
@@ -733,6 +775,7 @@ def evaluate_patient_against_criteria(
             impact_note=auto_note,
             is_hard_rule=True,
             is_mandatory=True,
+            clinical_parameter="has_active_autoimmune",
         ))
 
     # 13. Molecular Biomarker: EGFR Mutation (only when protocol targets EGFR wild-type)
@@ -762,6 +805,7 @@ def evaluate_patient_against_criteria(
             required_threshold="EGFR Negative (Wild-Type)",
             impact_note=egfr_mut_note,
             is_mandatory=True,
+            clinical_parameter="biomarker_egfr_positive",
         ))
 
     # 14. Molecular Biomarker: PD-L1 TPS Expression
@@ -791,6 +835,7 @@ def evaluate_patient_against_criteria(
             required_threshold=f">= {min_pdl1:.1f}%",
             impact_note=pdl1_note,
             is_mandatory=True,
+            clinical_parameter="pdl1_tps_pct",
         ))
 
     # 15. Molecular Biomarker: HER2 Negative (e.g., TNBC)
@@ -820,6 +865,7 @@ def evaluate_patient_against_criteria(
             required_threshold="HER2 Negative",
             impact_note=her2_note,
             is_mandatory=True,
+            clinical_parameter="biomarker_her2_positive",
         ))
 
     # 16. Molecular Biomarker: Hormone Receptor Negative (ER-/PR-)
@@ -849,6 +895,7 @@ def evaluate_patient_against_criteria(
             required_threshold="ER/PR Negative",
             impact_note=hr_note,
             is_mandatory=True,
+            clinical_parameter="biomarker_hr_positive",
         ))
 
     # 17. Molecular Biomarker: BCMA Positive (e.g., Multiple Myeloma bispecific/CAR-T)
@@ -878,6 +925,109 @@ def evaluate_patient_against_criteria(
             required_threshold="BCMA Positive",
             impact_note=bcma_note,
             is_mandatory=True,
+            clinical_parameter="biomarker_bcma_positive",
+        ))
+
+    # 18. C-11: ALK Rearrangement Exclusion
+    if criteria.exclude_alk_rearrangement is True:
+        alk_val = getattr(patient, "alk_rearrangement", None)
+        if alk_val is None:
+            alk_status, alk_ok, alk_pv = "NEEDS_INVESTIGATOR_REVIEW", False, "Unknown / Not Provided (Investigator Review Required)"
+            alk_note = "ALK rearrangement status undocumented. Requires molecular pathology review."
+        elif alk_val is True:
+            alk_status, alk_ok, alk_pv = "FAIL", False, "Confirmed Positive (ALK Rearranged)"
+            alk_note = "ALK rearrangement excludes participation under protocol criteria."
+            hard_exclusion_failures.append("ALK rearrangement (hard exclusion)")
+        else:
+            alk_status, alk_ok, alk_pv = "PASS", True, "Confirmed Negative (ALK Wild-Type)"
+            alk_note = "No ALK rearrangement detected."
+        checks.append(CriterionEvaluation(
+            criterion="ALK Rearrangement Status",
+            category="MOLECULAR_BIOMARKER",
+            status=alk_status,
+            passed=alk_ok,
+            patient_value=alk_pv,
+            required_threshold="ALK Negative",
+            impact_note=alk_note,
+            is_hard_rule=True,
+            is_mandatory=True,
+            clinical_parameter="alk_rearrangement",
+        ))
+
+    # 19. C-11: KRAS G12C Inclusion
+    if criteria.require_kras_g12c is True:
+        kras_val = getattr(patient, "kras_g12c", None)
+        if kras_val is None:
+            kras_status, kras_ok, kras_pv = "NEEDS_INVESTIGATOR_REVIEW", False, "Unknown / Not Provided (Investigator Review Required)"
+            kras_note = "KRAS G12C mutation status undocumented."
+        elif kras_val is False:
+            kras_status, kras_ok, kras_pv = "FAIL", False, "Confirmed Negative (No KRAS G12C)"
+            kras_note = "Protocol requires documented KRAS G12C mutation."
+        else:
+            kras_status, kras_ok, kras_pv = "PASS", True, "Confirmed Positive (KRAS G12C)"
+            kras_note = "Matches KRAS G12C molecular inclusion requirement."
+        checks.append(CriterionEvaluation(
+            criterion="KRAS G12C Mutation Status",
+            category="MOLECULAR_BIOMARKER",
+            status=kras_status,
+            passed=kras_ok,
+            patient_value=kras_pv,
+            required_threshold="KRAS G12C Positive",
+            impact_note=kras_note,
+            is_mandatory=True,
+            clinical_parameter="kras_g12c",
+        ))
+
+    # 20. C-11: Prior Checkpoint Inhibitor Exclusion
+    if criteria.exclude_prior_checkpoint_inhibitor is True:
+        io_val = getattr(patient, "prior_checkpoint_inhibitor", None)
+        if io_val is None:
+            io_status, io_ok, io_pv = "NEEDS_INVESTIGATOR_REVIEW", False, "Unknown / Not Provided (Investigator Review Required)"
+            io_note = "Prior immune checkpoint inhibitor exposure undocumented."
+        elif io_val is True:
+            io_status, io_ok, io_pv = "FAIL", False, "Prior Checkpoint Inhibitor Exposure"
+            io_note = "Prior PD-1/PD-L1/CTLA-4 checkpoint inhibitor therapy excludes participation."
+            hard_exclusion_failures.append("Prior checkpoint inhibitor exposure (hard exclusion)")
+        else:
+            io_status, io_ok, io_pv = "PASS", True, "IO-Naive (No Prior Checkpoint Inhibitor)"
+            io_note = "No prior checkpoint inhibitor exposure."
+        checks.append(CriterionEvaluation(
+            criterion="Prior Checkpoint Inhibitor Exposure",
+            category="TREATMENT_HISTORY",
+            status=io_status,
+            passed=io_ok,
+            patient_value=io_pv,
+            required_threshold="No Prior Checkpoint Inhibitor",
+            impact_note=io_note,
+            is_hard_rule=True,
+            is_mandatory=True,
+            clinical_parameter="prior_checkpoint_inhibitor",
+        ))
+
+    # 21. C-11: NYHA Heart Failure Class Maximum
+    if criteria.max_nyha_class is not None:
+        nyha_val = getattr(patient, "nyha_heart_failure_class", None)
+        if nyha_val is None:
+            nyha_status, nyha_ok, nyha_pv = "NEEDS_INVESTIGATOR_REVIEW", False, "Unknown / Not Provided (Investigator Review Required)"
+            nyha_note = "NYHA functional heart failure class undocumented."
+        elif int(nyha_val) > int(criteria.max_nyha_class):
+            nyha_status, nyha_ok, nyha_pv = "FAIL", False, f"NYHA Class {int(nyha_val)}"
+            nyha_note = f"NYHA Class {int(nyha_val)} exceeds maximum permitted Class {int(criteria.max_nyha_class)}."
+            hard_exclusion_failures.append(f"NYHA Class {int(nyha_val)} exceeds protocol maximum {int(criteria.max_nyha_class)}")
+        else:
+            nyha_status, nyha_ok, nyha_pv = "PASS", True, f"NYHA Class {int(nyha_val)}"
+            nyha_note = "Within permitted cardiac functional class threshold."
+        checks.append(CriterionEvaluation(
+            criterion="NYHA Heart Failure Class",
+            category="SAFETY_COMORBIDITY",
+            status=nyha_status,
+            passed=nyha_ok,
+            patient_value=nyha_pv,
+            required_threshold=f"<= Class {int(criteria.max_nyha_class)}",
+            impact_note=nyha_note,
+            is_hard_rule=True,
+            is_mandatory=True,
+            clinical_parameter="nyha_heart_failure_class",
         ))
 
     return checks, hard_exclusion_failures, borderline_egfr

@@ -69,6 +69,7 @@ class CohortFilterCriteria(BaseModel):
     min_hemoglobin: Optional[float] = Field(default=None, ge=0.0)
     min_egfr: Optional[float] = Field(default=None, ge=0.0, le=200.0)
     max_total_bilirubin: Optional[float] = Field(default=None, ge=0.0)
+    max_total_bilirubin_multiplier: Optional[float] = Field(default=None, ge=0.0)  # Multiple of ULN (ref 1.2 mg/dL)
     max_alt_multiplier: Optional[float] = Field(default=None, ge=0.0)  # Multiple of Upper Limit of Normal (ULN)
     max_alt_u_l: Optional[float] = Field(default=None, ge=0.0)  # Explicit ALT threshold in U/L if specified by protocol
     alt_uln_reference: float = Field(default=56.0, gt=0.0)  # Documented adult clinical reference standard ULN (U/L)
@@ -82,6 +83,10 @@ class CohortFilterCriteria(BaseModel):
     target_biomarker_hormone_receptor_negative: Optional[bool] = Field(default=None)
     target_biomarker_bcma_positive: Optional[bool] = Field(default=None)
     min_pdl1_tps: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    exclude_alk_rearrangement: Optional[bool] = Field(default=None)
+    require_kras_g12c: Optional[bool] = Field(default=None)
+    exclude_prior_checkpoint_inhibitor: Optional[bool] = Field(default=None)
+    max_nyha_class: Optional[int] = Field(default=None, ge=0, le=4)
 
     @field_validator(
         "min_anc",
@@ -89,6 +94,7 @@ class CohortFilterCriteria(BaseModel):
         "min_hemoglobin",
         "min_egfr",
         "max_total_bilirubin",
+        "max_total_bilirubin_multiplier",
         "max_alt_multiplier",
         "max_alt_u_l",
         "alt_uln_reference",

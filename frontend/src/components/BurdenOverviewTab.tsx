@@ -5,7 +5,7 @@ import {
   AlertTriangle, 
   Clock, 
   Users, 
-  DollarSign, 
+  TrendingUp, 
   CheckCircle2, 
   Flame,
   Activity,
@@ -96,7 +96,7 @@ export const BurdenOverviewTab: FC<BurdenOverviewTabProps> = ({
           value={endOfStudyRetention !== null && endOfStudyRetention !== undefined ? endOfStudyRetention : '—'}
           unit={endOfStudyRetention !== null && endOfStudyRetention !== undefined ? '%' : undefined}
           subtext={`Computed from PBI ${burden.composite_pbi_score} & ${burden.peak_burden_weeks.length} peak weeks`}
-          icon={DollarSign}
+          icon={TrendingUp}
           variant={
             endOfStudyRetention === null || endOfStudyRetention === undefined
               ? 'default'

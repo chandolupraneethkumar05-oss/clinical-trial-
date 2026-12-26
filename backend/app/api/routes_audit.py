@@ -8,7 +8,7 @@ import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Optional, Any
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
@@ -115,10 +115,15 @@ DEFAULT_CANONICAL_AUDIT_LOGS = [
 ]
 
 
-def _seed_audit_logs_if_empty(conn):
+CANONICAL_SEED_IDS = tuple(entry["id"] for entry in DEFAULT_CANONICAL_AUDIT_LOGS)
+
+
+def _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset: bool = True):
     """
     Populates audit table with initial baseline logs if empty and demo seeding is enabled.
     Disabled in production/staging to prevent inserting artificial compliance records.
+    Never deletes non-seed audit events; legacy seed upgrades only replace exact canonical
+    seed IDs when no real audit events exist and `allow_legacy_seed_reset` is True.
     """
     env = settings.ENVIRONMENT.lower().strip()
     if env not in {"development", "test"} or not settings.ENABLE_DEMO_SEEDING:
@@ -136,7 +141,28 @@ def _seed_audit_logs_if_empty(conn):
     row = conn.execute("SELECT count(*) FROM audit_logs").fetchone()
     if (row and row[0] == 0) or legacy_count > 0:
         if legacy_count > 0:
-            conn.execute("DELETE FROM audit_logs WHERE id LIKE 'aud-%'")
+            if not allow_legacy_seed_reset:
+                logger.warning(
+                    "Audit seed check detected mismatched hash on canonical genesis row 'aud-001'; "
+                    "skipping reset during verification to preserve tamper evidence."
+                )
+                return
+            placeholders = ", ".join("?" for _ in CANONICAL_SEED_IDS)
+            non_seed_count = conn.execute(
+                f"SELECT count(*) FROM audit_logs WHERE id NOT IN ({placeholders})",
+                CANONICAL_SEED_IDS,
+            ).fetchone()[0]
+            if non_seed_count > 0:
+                logger.warning(
+                    "Audit seed check detected mismatched hash on 'aud-001' alongside %d non-seed "
+                    "audit record(s); skipping reset to preserve audit trail integrity.",
+                    non_seed_count,
+                )
+                return
+            conn.execute(
+                f"DELETE FROM audit_logs WHERE id IN ({placeholders})",
+                CANONICAL_SEED_IDS,
+            )
         prev_hash = GENESIS_HASH
         for seq_idx, entry in enumerate(DEFAULT_CANONICAL_AUDIT_LOGS, start=1):
             calc_hash = compute_audit_hash(
@@ -309,22 +335,51 @@ def record_audit_event(
 
 @router.get("/logs", response_model=list[AuditEventModel])
 async def get_audit_logs(
+    limit: Optional[int] = Query(default=None, ge=1, le=1000, description="Optional maximum number of records"),
+    offset: int = Query(default=0, ge=0, description="Optional row offset for pagination"),
+    event_type: Optional[str] = Query(default=None, max_length=120, description="Optional exact event_type filter"),
     _user: AuthenticatedUser = Depends(require_role(["doctor", "admin"]))
 ):
     """
     Retrieves chronological audit trail records with SHA-256 cryptographic verification hashes.
+    Supports optional pagination and event_type filtering (returns full list when omitted).
     Restricted to clinical investigators and administrators.
     """
     conn = db_client.get_connection()
     try:
-        _seed_audit_logs_if_empty(conn)
-        rows = conn.execute(
+        _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset=False)
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if event_type and event_type.strip():
+            where_clauses.append("action = ?")
+            params.append(event_type.strip())
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        if limit is not None:
+            sql = f"""
+                SELECT id, ts_str, action, user_name, details, previous_hash, verification_hash
+                FROM (
+                    SELECT id, CAST(timestamp AS VARCHAR) AS ts_str, action, user_name, details,
+                           previous_hash, verification_hash,
+                           COALESCE(chain_seq, 0) AS _seq, timestamp AS _ts
+                    FROM audit_logs
+                    {where_sql}
+                    ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
+                    LIMIT ? OFFSET ?
+                ) recent_page
+                ORDER BY _seq ASC, _ts ASC, id ASC
             """
-            SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
-            FROM audit_logs
-            ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
+            params.extend([limit, offset])
+        else:
+            sql = f"""
+                SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
+                FROM audit_logs
+                {where_sql}
+                ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
             """
-        ).fetchall()
+            if offset > 0:
+                sql += " OFFSET ?"
+                params.append(offset)
+        rows = conn.execute(sql, params).fetchall()
 
         events = []
         for r in rows:
@@ -353,7 +408,7 @@ async def verify_audit_trail_integrity(
     """
     conn = db_client.get_connection()
     try:
-        _seed_audit_logs_if_empty(conn)
+        _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset=False)
         rows = conn.execute(
             """
             SELECT id, CAST(timestamp AS VARCHAR), user_id, user_role, action,

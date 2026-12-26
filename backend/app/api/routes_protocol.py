@@ -34,11 +34,16 @@ _SAMPLE_FILTER_LABELS: dict[str, tuple[str, str, str, str, bool]] = {
     "min_platelets": ("CRIT-PLT", "platelets_k_ul", ">=", "Platelets minimum (10^3/uL)", False),
     "min_hemoglobin": ("CRIT-HGB", "hemoglobin_g_dl", ">=", "Hemoglobin minimum (g/dL)", False),
     "max_total_bilirubin": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "Total bilirubin maximum (mg/dL)", False),
+    "max_total_bilirubin_multiplier": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "Total bilirubin maximum (x ULN)", False),
     "max_alt_multiplier": ("CRIT-ALT", "alt_u_l", "<=", "ALT hepatic transaminase ULN multiplier", False),
     "min_prior_lines": ("CRIT-PRIOR-MIN", "prior_lines", ">=", "Minimum prior systemic therapy lines", False),
     "max_prior_lines": ("CRIT-PRIOR-MAX", "prior_lines", "<=", "Maximum prior systemic therapy lines", False),
     "allow_stable_brain_mets": ("CRIT-CNS", "has_active_brain_mets", "!=", "CNS metastasis eligibility rule", True),
     "exclude_active_autoimmune": ("CRIT-AUTOIMMUNE", "has_active_autoimmune", "!=", "Active autoimmune disease rule", True),
+    "exclude_alk_rearrangement": ("CRIT-ALK-NEG", "alk_rearrangement", "!=", "ALK rearrangement exclusion rule", True),
+    "require_kras_g12c": ("CRIT-KRAS-G12C", "kras_g12c", "==", "KRAS G12C inclusion rule", True),
+    "exclude_prior_checkpoint_inhibitor": ("CRIT-PRIOR-IO", "prior_checkpoint_inhibitor", "!=", "Prior checkpoint inhibitor exclusion", True),
+    "max_nyha_class": ("CRIT-NYHA", "nyha_heart_failure_class", "<=", "Maximum NYHA heart failure class", True),
 }
 
 _FILTER_TO_CRITERION_META: dict[str, tuple[str, str, str, str, str, bool]] = {
@@ -50,7 +55,8 @@ _FILTER_TO_CRITERION_META: dict[str, tuple[str, str, str, str, str, bool]] = {
     "min_anc": ("CRIT-ANC", "anc_cells_ul", ">=", "INCLUSION", "Minimum ANC (cells/uL)", False),
     "min_platelets": ("CRIT-PLT", "platelets_k_ul", ">=", "INCLUSION", "Minimum platelets (x10^3/uL)", False),
     "min_hemoglobin": ("CRIT-HGB", "hemoglobin_g_dl", ">=", "INCLUSION", "Minimum hemoglobin (g/dL)", False),
-    "max_total_bilirubin": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "INCLUSION", "Maximum total bilirubin", False),
+    "max_total_bilirubin": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "INCLUSION", "Maximum total bilirubin (mg/dL)", False),
+    "max_total_bilirubin_multiplier": ("CRIT-BILI", "total_bilirubin_mg_dl", "<=", "INCLUSION", "Maximum total bilirubin (x ULN)", False),
     "max_alt_multiplier": ("CRIT-ALT", "alt_u_l", "<=", "INCLUSION", "Maximum ALT (x ULN)", False),
     "min_prior_lines": ("CRIT-PRIOR-MIN", "prior_lines", ">=", "INCLUSION", "Minimum prior therapy lines", False),
     "max_prior_lines": ("CRIT-PRIOR", "prior_lines", "<=", "INCLUSION", "Maximum prior therapy lines", False),
@@ -63,6 +69,10 @@ _FILTER_TO_CRITERION_META: dict[str, tuple[str, str, str, str, str, bool]] = {
     "target_biomarker_hormone_receptor_negative": ("CRIT-HR-NEG", "biomarker_hr_positive", "!=", "EXCLUSION", "Hormone receptor negative requirement", True),
     "target_biomarker_bcma_positive": ("CRIT-BCMA-POS", "biomarker_bcma_positive", "==", "INCLUSION", "BCMA positive requirement", True),
     "min_pdl1_tps": ("CRIT-PDL1", "pdl1_tps_pct", ">=", "INCLUSION", "PD-L1 TPS minimum (%)", False),
+    "exclude_alk_rearrangement": ("CRIT-ALK-NEG", "alk_rearrangement", "!=", "EXCLUSION", "ALK rearrangement exclusion", True),
+    "require_kras_g12c": ("CRIT-KRAS-G12C", "kras_g12c", "==", "INCLUSION", "KRAS G12C mutation requirement", True),
+    "exclude_prior_checkpoint_inhibitor": ("CRIT-PRIOR-IO", "prior_checkpoint_inhibitor", "!=", "EXCLUSION", "Prior checkpoint inhibitor exclusion", True),
+    "max_nyha_class": ("CRIT-NYHA", "nyha_heart_failure_class", "<=", "EXCLUSION", "Maximum NYHA heart failure class", True),
 }
 
 
@@ -264,7 +274,7 @@ def get_canonical_nsclc_sample_protocol() -> ClinicalTrialProtocol:
             "min_platelets": 100.0,
             "min_hemoglobin": 9.0,
             "min_egfr": 60.0,
-            "max_total_bilirubin": 1.5,
+            "max_total_bilirubin_multiplier": 1.5,
             "max_alt_multiplier": 2.5,
             "min_prior_lines": 0,
             "max_prior_lines": 0,

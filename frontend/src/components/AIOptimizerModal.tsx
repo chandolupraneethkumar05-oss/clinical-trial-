@@ -27,7 +27,11 @@ interface AIOptimizerModalProps {
   isOpen: boolean;
   onClose: () => void;
   protocol: ClinicalProtocol;
-  onApplyAmendment: (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => Promise<void>;
+  onApplyAmendment: (
+    amendmentId: string,
+    approvedProposal?: ProtocolAmendmentProposal,
+    baseProtocolOverride?: ClinicalProtocol
+  ) => Promise<ClinicalProtocol | void>;
   appliedAmendmentIds: string[];
   onUnauthorized?: () => void;
 }
@@ -114,15 +118,18 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Aggregate live computed metrics
-  const totalCandidateLift = proposals.reduce((acc, p) => acc + p.candidate_yield_lift, 0);
-  const totalPbiReduction = proposals.reduce((acc, p) => acc + p.pbi_reduction_points, 0);
-  const totalAccrualMonths = proposals.reduce((acc, p) => acc + p.estimated_accrual_acceleration_months, 0);
+  // Use non-overlapping single-proposal maximums to avoid double-counting shared patients/deltas
+  const maxCandidateLift = proposals.reduce((max, p) => Math.max(max, p.candidate_yield_lift), 0);
+  const maxPbiReduction = proposals.reduce((max, p) => Math.max(max, p.pbi_reduction_points), 0);
+  const maxAccrualMonths = proposals.reduce(
+    (max, p) => Math.max(max, p.estimated_accrual_acceleration_months),
+    0
+  );
   const parsedBurnRate = Number(monthlyBurnRateUsd);
   const hasCustomBurnRate = Number.isFinite(parsedBurnRate) && parsedBurnRate > 0;
   const computedSavingsUsd = hasCustomBurnRate
-    ? totalAccrualMonths * parsedBurnRate
-    : proposals.reduce((acc, p) => acc + p.projected_sponsor_cost_savings_usd, 0);
+    ? maxAccrualMonths * parsedBurnRate
+    : proposals.reduce((max, p) => Math.max(max, p.projected_sponsor_cost_savings_usd), 0);
 
   // Filtered proposals
   const filteredProposals = proposals.filter((p) => {
@@ -151,9 +158,13 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
     setApplyingAll(true);
     setApplyError(null);
     try {
+      let workingProtocol: ClinicalProtocol = protocol;
       for (const p of proposals) {
         if (!appliedAmendmentIds.includes(p.amendment_id)) {
-          await onApplyAmendment(p.amendment_id, p);
+          const updated = await onApplyAmendment(p.amendment_id, p, workingProtocol);
+          if (updated) {
+            workingProtocol = updated;
+          }
         }
       }
     } catch (err: unknown) {
@@ -209,10 +220,13 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
                 <Users className="h-3.5 w-3.5 text-terracotta-500" />
               </div>
               <div className="font-serif font-bold text-2xl text-charcoal-950">
-                +{totalCandidateLift} <span className="text-xs font-mono font-normal text-terracotta-600">pts</span>
+                +{maxCandidateLift}{' '}
+                <span className="text-xs font-mono font-normal text-terracotta-600">
+                  {maxCandidateLift === 1 ? 'candidate' : 'candidates'}
+                </span>
               </div>
               <p className="text-[11px] text-charcoal-600 font-sans mt-0.5">
-                Measured in synthetic DuckDB cohort
+                Best single-amendment lift (non-additive)
               </p>
             </div>
 
@@ -223,10 +237,10 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
                 <TrendingUp className="h-3.5 w-3.5 text-sage-600" />
               </div>
               <div className="font-serif font-bold text-2xl text-charcoal-950">
-                -{totalPbiReduction.toFixed(1)} <span className="text-xs font-mono font-normal text-sage-600">pts</span>
+                -{maxPbiReduction.toFixed(1)} <span className="text-xs font-mono font-normal text-sage-600">pts</span>
               </div>
               <p className="text-[11px] text-charcoal-600 font-sans mt-0.5">
-                Re-scored via BurdenScoringEngine
+                Largest single-amendment PBI reduction
               </p>
             </div>
 
@@ -237,10 +251,10 @@ export const AIOptimizerModal: FC<AIOptimizerModalProps> = ({
                 <Clock className="h-3.5 w-3.5 text-indigo-500" />
               </div>
               <div className="font-serif font-bold text-2xl text-charcoal-950">
-                +{totalAccrualMonths.toFixed(1)} <span className="text-xs font-mono font-normal text-indigo-600">mo</span>
+                +{maxAccrualMonths.toFixed(1)} <span className="text-xs font-mono font-normal text-indigo-600">mo</span>
               </div>
               <p className="text-[11px] text-charcoal-600 font-sans mt-0.5">
-                Derived from yield &amp; retention delta
+                Top single-amendment timeline delta
               </p>
             </div>
 

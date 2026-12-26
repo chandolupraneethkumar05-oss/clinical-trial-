@@ -199,15 +199,15 @@ def _match_eval_to_structured_criterion(
         param_hints = ("age",)
     elif "cancer stage" in label:
         param_hints = ("cancer_stage",)
-    elif "target cancer" in label:
+    elif "target cancer" in label or "primary cancer diagnosis" in label:
         param_hints = ("cancer_type",)
     elif "ecog" in label:
         param_hints = ("ecog_score",)
-    elif "renal clearance" in label or "egfr" in label and "mutation" not in label:
+    elif "renal clearance" in label or ("egfr" in label and "mutation" not in label):
         param_hints = ("egfr_ml_min",)
     elif "anc" in label:
         param_hints = ("anc_cells_ul",)
-    elif "platelets" in label:
+    elif "platelet" in label:
         param_hints = ("platelets_k_ul",)
     elif "hemoglobin" in label:
         param_hints = ("hemoglobin_g_dl",)
@@ -215,13 +215,13 @@ def _match_eval_to_structured_criterion(
         param_hints = ("total_bilirubin_mg_dl",)
     elif "alt" in label:
         param_hints = ("alt_u_l",)
-    elif "prior systemic" in label:
+    elif "prior systemic" in label or "prior lines" in label:
         param_hints = ("prior_lines",)
     elif "cns" in label or "brain" in label:
         param_hints = ("has_active_brain_mets",)
     elif "autoimmune" in label:
         param_hints = ("has_active_autoimmune",)
-    elif "egfr sensitizing" in label:
+    elif "egfr sensitizing" in label or "egfr mutation" in label:
         param_hints = ("biomarker_egfr_positive",)
     elif "her2" in label:
         param_hints = ("biomarker_her2_positive",)
@@ -251,7 +251,12 @@ def _map_check_eval_state(status: str, is_crit_verified: bool = True) -> str:
 def _matching_structured_criteria(
     criterion_name: str,
     criteria_list: list[StructuredCriterion],
+    clinical_parameter: Optional[str] = None,
 ) -> list[StructuredCriterion]:
+    if clinical_parameter:
+        direct = [c for c in criteria_list if c.clinical_parameter == clinical_parameter]
+        if direct:
+            return direct
     primary = _match_eval_to_structured_criterion(criterion_name, criteria_list)
     if not primary or not primary.clinical_parameter:
         return [primary] if primary else []
@@ -315,7 +320,11 @@ def evaluate_patient_against_protocol(
     unverified_check_names: list[str] = []
 
     for ev in evaluations:
-        matching_crits = _matching_structured_criteria(ev.criterion, proto_criteria)
+        matching_crits = _matching_structured_criteria(
+            ev.criterion,
+            proto_criteria,
+            clinical_parameter=getattr(ev, "clinical_parameter", None),
+        )
         if matching_crits:
             for mc in matching_crits:
                 matched_crit_ids.add(mc.criterion_id)
@@ -928,9 +937,25 @@ async def list_patient_screenings(
                     matches=parsed_matches,
                 )
             )
-        return results
     finally:
         conn.close()
+
+    if current_user.role != "patient":
+        try:
+            from app.api.routes_audit import record_audit_event
+            record_audit_event(
+                user_id=current_user.id,
+                user_name=current_user.name,
+                user_role=current_user.role,
+                action="PHI_SCREENINGS_ACCESSED",
+                resource_type="PATIENT_SCREENING",
+                resource_id=None,
+                details=f"Staff accessed {len(results)} patient screening record(s).",
+            )
+        except Exception:
+            logger.warning("Failed to record PHI read audit event for screenings list")
+
+    return results
 
 
 @router.post("/screenings/{screening_id}/verify", response_model=ScreeningResponse)
@@ -1127,12 +1152,26 @@ async def express_patient_interest(
                 "message": "Interest is already registered with the clinical site coordinator.",
             }
 
+        subject_name = current_user.name
+        subject_email = current_user.email
+        if patient_id != current_user.id:
+            subj_row = conn.execute(
+                "SELECT name, email FROM users WHERE id = ?",
+                (patient_id,),
+            ).fetchone()
+            if subj_row:
+                subject_name = subj_row[0] or f"Subject {patient_id}"
+                subject_email = subj_row[1] or ""
+            else:
+                subject_name = f"Subject {patient_id}"
+                subject_email = ""
+
         conn.execute(
             """
             INSERT INTO patient_interests (id, patient_id, protocol_id, patient_name, patient_email, status, submitted_at)
             VALUES (?, ?, ?, ?, ?, 'SUBMITTED', CURRENT_TIMESTAMP)
             """,
-            (interest_id, patient_id, payload.protocol_id, current_user.name, current_user.email),
+            (interest_id, patient_id, payload.protocol_id, subject_name, subject_email),
         )
     finally:
         conn.close()
@@ -1202,9 +1241,25 @@ async def get_patient_interests(
                 status=r[5],
                 submitted_at=str(r[6]),
             ))
-        return interests
     finally:
         conn.close()
+
+    if current_user.role != "patient":
+        try:
+            from app.api.routes_audit import record_audit_event
+            record_audit_event(
+                user_id=current_user.id,
+                user_name=current_user.name,
+                user_role=current_user.role,
+                action="PHI_INTERESTS_ACCESSED",
+                resource_type="PATIENT_INTEREST",
+                resource_id=None,
+                details=f"Staff accessed {len(interests)} patient interest record(s).",
+            )
+        except Exception:
+            logger.warning("Failed to record PHI read audit event for interests list")
+
+    return interests
 
 
 @router.get("/interests/{interest_id}", response_model=PatientInterestRecord)

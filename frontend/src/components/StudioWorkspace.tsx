@@ -83,7 +83,11 @@ interface StudioWorkspaceProps {
   onReplayTour?: () => void;
   onSwitchTemplate: (type: 'nsclc' | 'tnbc' | 'myeloma') => void;
   onUploadFile?: (file: File) => void;
-  onApplyAmendment?: (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => Promise<void>;
+  onApplyAmendment?: (
+    amendmentId: string,
+    approvedProposal?: ProtocolAmendmentProposal,
+    baseProtocolOverride?: ClinicalProtocol
+  ) => Promise<ClinicalProtocol | void>;
   onProtocolUpdated?: (updatedProtocol: ClinicalProtocol) => void | Promise<void>;
   onUnauthorized?: () => void;
   appliedAmendmentIds?: string[];
@@ -338,12 +342,15 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
     }
   };
 
-  // Determine active template type if matching
-  const currentTemplateType = protocol.protocol_id.includes('002') 
-    ? 'tnbc' 
-    : protocol.protocol_id.includes('003') 
-    ? 'myeloma' 
-    : 'nsclc';
+  // Determine active canonical template type using exact protocol IDs (I-6 fix)
+  const currentTemplateType =
+    protocol.protocol_id === 'PS-ONC-2026-002'
+      ? 'tnbc'
+      : protocol.protocol_id === 'PS-ONC-2026-003'
+      ? 'myeloma'
+      : protocol.protocol_id === 'PS-ONC-2026-001'
+      ? 'nsclc'
+      : null;
 
   // Inline Drag and Drop Handler
   const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {

@@ -38,7 +38,9 @@ def test_propose_amendments():
     ids = [p["amendment_id"] for p in proposals]
     assert "AMD-01" in ids  # Renal
     assert "AMD-02" in ids  # ctDNA Liquid Biopsy
-    assert "AMD-03" in ids  # Brain Mets
+    # Canonical NSCLC template already sets allow_stable_brain_mets=True; AMD-03 must NOT falsely fire
+    assert "AMD-03" not in ids
+    assert "AMD-04" in ids  # Decentralized PK
 
     # Verify model structure & non-fabricated dynamic metrics
     first = proposals[0]
@@ -107,3 +109,34 @@ def test_apply_amendment_decentralize_biopsy():
     # Verify Week 12 no longer has tumor biopsy
     w12_visit = next(v for v in updated["visits"] if v["week_number"] == 12)
     assert not any("tumor biopsy" in p["name"].lower() for p in w12_visit["procedures"])
+
+
+def test_amd03_proposed_only_when_stable_cns_disallowed_and_creates_valid_criterion():
+    # C-9: When allow_stable_brain_mets is False, AMD-03 MUST fire with positive lift and valid StructuredCriterion
+    sample_resp = client.get("/api/v1/protocol/sample")
+    assert sample_resp.status_code == 200
+    protocol = sample_resp.json()
+    protocol["eligibility"]["structured_filters"]["allow_stable_brain_mets"] = False
+    protocol["eligibility"]["criteria"] = [
+        c for c in protocol["eligibility"]["criteria"] if c["criterion_id"] != "CRIT-CNS"
+    ]
+
+    headers = get_doctor_auth_headers()
+    opt_resp = client.post("/api/v1/optimizer/propose-amendments", json=protocol, headers=headers)
+    assert opt_resp.status_code == 200
+    proposals = opt_resp.json()
+    amd03 = next(p for p in proposals if p["amendment_id"] == "AMD-03")
+    assert amd03["candidate_yield_lift"] > 0
+    assert amd03["is_recommended"] is True
+
+    apply_resp = client.post(
+        "/api/v1/optimizer/apply-amendment",
+        json={"protocol": protocol, "amendment_id": "AMD-03"},
+        headers=headers,
+    )
+    assert apply_resp.status_code == 200
+    updated = apply_resp.json()
+    assert updated["eligibility"]["structured_filters"]["allow_stable_brain_mets"] is True
+    cns_crit = next(c for c in updated["eligibility"]["criteria"] if c["criterion_id"] == "CRIT-CNS")
+    assert cns_crit["clinical_parameter"] == "has_active_brain_mets"
+    assert "category" not in cns_crit

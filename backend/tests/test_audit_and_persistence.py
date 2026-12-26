@@ -227,3 +227,150 @@ def test_duckdb_production_startup_fail_closed_on_lock(monkeypatch):
     with pytest.raises(RuntimeError, match=r"\[STARTUP FAILURE\] Production DuckDB database"):
         DuckDBClient(db_path="/tmp/mock_prod.duckdb")
 
+
+def _create_isolated_audit_conn():
+    import duckdb
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE audit_logs (
+            id VARCHAR PRIMARY KEY,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            user_id VARCHAR,
+            user_name VARCHAR,
+            user_role VARCHAR,
+            action VARCHAR NOT NULL,
+            resource_type VARCHAR NOT NULL,
+            resource_id VARCHAR,
+            details VARCHAR,
+            previous_hash VARCHAR NOT NULL,
+            verification_hash VARCHAR NOT NULL,
+            chain_seq BIGINT
+        )
+        """
+    )
+    return conn
+
+
+def test_seed_audit_logs_never_deletes_real_events_on_legacy_hash(monkeypatch):
+    """
+    S-4 regression: When aud-001 has a mismatched/legacy verification_hash AND real
+    audit records (with 'aud-<hex>' IDs) exist, _seed_audit_logs_if_empty must NEVER
+    delete the real records or overwrite aud-001.
+    """
+    from app.api.routes_audit import _seed_audit_logs_if_empty, _insert_audit_event_in_conn
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    monkeypatch.setattr(settings, "ENABLE_DEMO_SEEDING", True)
+
+    conn = _create_isolated_audit_conn()
+    try:
+        _seed_audit_logs_if_empty(conn)
+        real_event = _insert_audit_event_in_conn(
+            conn=conn,
+            user_id="usr-doc-1",
+            user_name="Dr. Elena Vance",
+            user_role="doctor",
+            action="PROTOCOL_UPDATED",
+            resource_type="PROTOCOL",
+            resource_id="PS-ONC-2026-001",
+            details="Real compliance event that must survive seed checks.",
+        )
+        assert real_event.id.startswith("aud-")
+
+        conn.execute(
+            "UPDATE audit_logs SET verification_hash = 'SHA256: legacy_mismatch' WHERE id = 'aud-001'"
+        )
+
+        # Running seed check must preserve real event and keep tampered aud-001 intact
+        _seed_audit_logs_if_empty(conn)
+
+        ids = {r[0] for r in conn.execute("SELECT id FROM audit_logs").fetchall()}
+        assert real_event.id in ids, "Real audit record was deleted by seed check!"
+        assert len(ids) == 6
+        aud_001_hash = conn.execute(
+            "SELECT verification_hash FROM audit_logs WHERE id = 'aud-001'"
+        ).fetchone()[0]
+        assert aud_001_hash == "SHA256: legacy_mismatch"
+    finally:
+        conn.close()
+
+
+def test_seed_audit_logs_replaces_only_canonical_seed_ids_when_no_real_events(monkeypatch):
+    """
+    S-4 regression: When ONLY canonical seed rows exist with a legacy aud-001 hash,
+    _seed_audit_logs_if_empty upgrades only aud-001..aud-005 cleanly, and
+    allow_legacy_seed_reset=False leaves even seed-only mismatches untouched.
+    """
+    from app.api.routes_audit import _seed_audit_logs_if_empty, CANONICAL_SEED_IDS
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    monkeypatch.setattr(settings, "ENABLE_DEMO_SEEDING", True)
+
+    conn = _create_isolated_audit_conn()
+    try:
+        _seed_audit_logs_if_empty(conn)
+        conn.execute(
+            "UPDATE audit_logs SET verification_hash = 'SHA256: legacy_seed_hash' WHERE id = 'aud-001'"
+        )
+
+        # Verification mode must NOT reset even when only canonical seed rows exist
+        _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset=False)
+        still_mismatched = conn.execute(
+            "SELECT verification_hash FROM audit_logs WHERE id = 'aud-001'"
+        ).fetchone()[0]
+        assert still_mismatched == "SHA256: legacy_seed_hash"
+
+        # Default legacy upgrade mode replaces only exact canonical seed IDs
+        _seed_audit_logs_if_empty(conn)
+        rows = conn.execute("SELECT id, verification_hash FROM audit_logs ORDER BY chain_seq ASC").fetchall()
+        assert tuple(r[0] for r in rows) == CANONICAL_SEED_IDS
+        assert rows[0][1] != "SHA256: legacy_seed_hash"
+        assert rows[0][1].startswith("SHA256: ")
+    finally:
+        conn.close()
+
+
+def test_verify_endpoint_detects_tampered_aud001_verification_hash():
+    """
+    S-4 regression: GET /api/v1/audit/verify must report tampering when aud-001's
+    verification_hash is altered, instead of silently re-seeding the ledger.
+    """
+    from app.db.duckdb_client import db_client
+
+    doctor_token = get_token_for("elena.vance@novartis.com", "Novartis2026!")
+
+    conn = db_client.get_connection()
+    try:
+        orig_row = conn.execute(
+            "SELECT verification_hash FROM audit_logs WHERE id = 'aud-001'"
+        ).fetchone()
+        assert orig_row is not None
+        orig_hash = orig_row[0]
+        conn.execute(
+            "UPDATE audit_logs SET verification_hash = 'SHA256: tampered_genesis_hash' WHERE id = 'aud-001'"
+        )
+    finally:
+        conn.close()
+
+    try:
+        resp = client.get(
+            "/api/v1/audit/verify",
+            headers={"Authorization": f"Bearer {doctor_token}"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["valid"] is False
+        assert data["tampered_event_id"] == "aud-001"
+    finally:
+        restore_conn = db_client.get_connection()
+        try:
+            restore_conn.execute(
+                "UPDATE audit_logs SET verification_hash = ? WHERE id = 'aud-001'",
+                (orig_hash,),
+            )
+        finally:
+            restore_conn.close()
+

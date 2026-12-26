@@ -1080,76 +1080,382 @@ class ProtocolPDFParser:
         else:
             missing_domains.append("prior_lines")
 
-        # ── 3H. Hematologic & Hepatic Labs (explicit only) ───────────────────
-        anc_val, _, _, _ = self._extract_lab_cutoff(
+        # ── 3H. Hematologic & Hepatic Labs (explicit only; preserve provenance & conflicts) ─
+        def _record_lab_criterion(
+            crit_id: str,
+            filter_key: str,
+            param_name: str,
+            label: str,
+            val: Optional[float],
+            pg: Optional[int],
+            snip: Optional[str],
+            conflict: Optional[str],
+            comparator: str,
+            unit: str,
+        ) -> None:
+            if conflict:
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id=crit_id,
+                        description=f"Conflicting {label} thresholds detected",
+                        criterion_type="CONFLICT",
+                        clinical_parameter=param_name,
+                        comparator="UNSPECIFIED",
+                        threshold=None,
+                        unit=unit,
+                        source_section="Inclusion/Exclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=snip,
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=None,
+                        validation_status="AMBIGUOUS",
+                        review_status="AMBIGUOUS",
+                        conflict_details=conflict,
+                    )
+                )
+                extraction_warnings.append(conflict)
+            elif val is not None:
+                structured_filters[filter_key] = val
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id=crit_id,
+                        description=f"{label} {comparator} {val:g} {unit}".strip(),
+                        criterion_type="INCLUSION",
+                        clinical_parameter=param_name,
+                        comparator=comparator,
+                        threshold=val,
+                        unit=unit,
+                        source_section="Inclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=pg,
+                        source_text=snip,
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=0.95,
+                        confidence_calibrated=False,
+                        validation_status="VALIDATED",
+                        review_status="VERIFIED",
+                    )
+                )
+
+        anc_val, anc_pg, anc_snip, anc_conflict = self._extract_lab_cutoff(
             eligibility_text, elig_page_lines,
             [(r"\banc\s*(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1000.0, 100.0, 100000.0),
              (r"neutrophil[^;\n]*?(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1000.0, 100.0, 100000.0)],
         )
-        if anc_val is not None:
-            structured_filters["min_anc"] = anc_val
-        plt_val, _, _, _ = self._extract_lab_cutoff(
+        _record_lab_criterion(
+            "CRIT-ANC", "min_anc", "anc_cells_ul", "Absolute Neutrophil Count (ANC)",
+            anc_val, anc_pg, anc_snip, anc_conflict, ">=", "/uL",
+        )
+
+        plt_val, plt_pg, plt_snip, plt_conflict = self._extract_lab_cutoff(
             eligibility_text, elig_page_lines,
             [(r"platelets?\s*(?:[≥>]=?|at\s+least)\s*(\d[\d,]*(?:\.\d+)?)", 1.0, 10.0, 5000.0)],
         )
-        if plt_val is None:
+        if plt_val is None and not plt_conflict:
             # Handle 100,000/uL format -> 100 x10^3/uL
             m_plt = re.search(r"platelets?\s*(?:[≥>]=?|at\s+least)\s*(\d{2,3}),?000\b", eligibility_text, re.IGNORECASE)
             if m_plt:
-                structured_filters["min_platelets"] = float(m_plt.group(1))
-        else:
-            structured_filters["min_platelets"] = plt_val
-        hb_val, _, _, _ = self._extract_lab_cutoff(
+                plt_val = float(m_plt.group(1))
+                plt_pg, plt_snip = self._find_evidence_location(elig_page_lines, re.escape(m_plt.group(0)))
+        _record_lab_criterion(
+            "CRIT-PLT", "min_platelets", "platelets_k_ul", "Platelet Count",
+            plt_val, plt_pg, plt_snip, plt_conflict, ">=", "x10^3/uL",
+        )
+
+        hb_val, hb_pg, hb_snip, hb_conflict = self._extract_lab_cutoff(
             eligibility_text, elig_page_lines,
             [(r"(?:hemoglobin|hgb|hb)\s*(?:[≥>]=?|at\s+least)\s*(\d+(?:\.\d+)?)\s*g/dl", 1.0, 5.0, 25.0)],
         )
-        if hb_val is not None:
-            structured_filters["min_hemoglobin"] = hb_val
-        bili_val, _, _, _ = self._extract_lab_cutoff(
-            eligibility_text, elig_page_lines,
-            [(r"(?:total\s+)?bilirubin\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*(?:x\s*uln|mg/dl)?", 1.0, 0.2, 10.0)],
+        _record_lab_criterion(
+            "CRIT-HGB", "min_hemoglobin", "hemoglobin_g_dl", "Hemoglobin",
+            hb_val, hb_pg, hb_snip, hb_conflict, ">=", "g/dL",
         )
-        if bili_val is not None:
-            structured_filters["max_total_bilirubin"] = bili_val
-        alt_mult_val, _, _, _ = self._extract_lab_cutoff(
+
+        # Total Bilirubin: strictly separate explicit mg/dL vs explicit x ULN vs unitless (never conflate!)
+        bili_mg_val, bili_mg_pg, bili_mg_snip, bili_mg_conflict = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"(?:total\s+)?bilirubin\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*mg/dl\b", 1.0, 0.2, 20.0)],
+        )
+        bili_uln_val, bili_uln_pg, bili_uln_snip, bili_uln_conflict = self._extract_lab_cutoff(
+            eligibility_text, elig_page_lines,
+            [(r"(?:total\s+)?bilirubin\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*x\s*uln\b", 1.0, 0.2, 10.0)],
+        )
+        if bili_mg_conflict or bili_uln_conflict or (bili_mg_val is not None and bili_uln_val is not None):
+            bili_conf_msg = (
+                bili_mg_conflict
+                or bili_uln_conflict
+                or f"Conflicting bilirubin thresholds detected ({bili_mg_val} mg/dL vs {bili_uln_val} x ULN)."
+            )
+            _record_lab_criterion(
+                "CRIT-BILI", "max_total_bilirubin", "total_bilirubin_mg_dl", "Total Bilirubin",
+                None, bili_mg_pg or bili_uln_pg, bili_mg_snip or bili_uln_snip, bili_conf_msg, "<=", "mg/dL",
+            )
+        elif bili_mg_val is not None:
+            _record_lab_criterion(
+                "CRIT-BILI", "max_total_bilirubin", "total_bilirubin_mg_dl", "Total Bilirubin",
+                bili_mg_val, bili_mg_pg, bili_mg_snip, None, "<=", "mg/dL",
+            )
+        elif bili_uln_val is not None:
+            _record_lab_criterion(
+                "CRIT-BILI", "max_total_bilirubin_multiplier", "total_bilirubin_mg_dl", "Total Bilirubin",
+                bili_uln_val, bili_uln_pg, bili_uln_snip, None, "<=", "x ULN",
+            )
+        else:
+            bili_bare_m = re.search(
+                r"(?:total\s+)?bilirubin\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)(?!\s*(?:mg/dl|x\s*uln))\b",
+                eligibility_text,
+                re.IGNORECASE,
+            )
+            if bili_bare_m:
+                bare_pg, bare_snip = self._find_evidence_location(elig_page_lines, re.escape(bili_bare_m.group(0)))
+                unit_warn = (
+                    f"Total bilirubin threshold ({bili_bare_m.group(1)}) lacks explicit unit ('mg/dL' vs 'x ULN'); "
+                    "human review required before screening."
+                )
+                structured_criteria.append(
+                    StructuredCriterion(
+                        criterion_id="CRIT-BILI",
+                        description=f"Total Bilirubin <= {bili_bare_m.group(1)} (unit unspecified — review required)",
+                        criterion_type="INCLUSION",
+                        clinical_parameter="total_bilirubin_mg_dl",
+                        comparator="<=",
+                        threshold=float(bili_bare_m.group(1)),
+                        unit=None,
+                        source_section="Inclusion Criteria",
+                        source_type="PDF_EXTRACTED",
+                        source_page=bare_pg,
+                        source_text=bare_snip,
+                        extraction_method="deterministic_regex",
+                        extraction_confidence=None,
+                        validation_status="AMBIGUOUS",
+                        review_status="NEEDS_REVIEW",
+                        conflict_details=unit_warn,
+                    )
+                )
+                extraction_warnings.append(unit_warn)
+
+        alt_mult_val, alt_pg, alt_snip, alt_conflict = self._extract_lab_cutoff(
             eligibility_text, elig_page_lines,
             [(r"\b(?:alt|ast/alt|ast\s+and\s+alt)\s*(?:[≤<]=?)\s*(\d+(?:\.\d+)?)\s*x\s*uln", 1.0, 0.5, 20.0)],
         )
-        if alt_mult_val is not None:
-            structured_filters["max_alt_multiplier"] = alt_mult_val
+        _record_lab_criterion(
+            "CRIT-ALT", "max_alt_multiplier", "alt_u_l", "Alanine Aminotransferase (ALT)",
+            alt_mult_val, alt_pg, alt_snip, alt_conflict, "<=", "x ULN",
+        )
 
-        # ── 3I. Indication, Disease Target & Biomarkers (never confuse eGFR kidney with EGFR mutation) ─
+        # ── 3I. Indication, Disease Target & Biomarkers (never confuse eGFR kidney with EGFR mutation or invert polarity) ─
         is_tnbc = "tnbc" in indication.lower() or "triple-negative" in indication.lower()
         is_myeloma = "myeloma" in indication.lower()
         is_nsclc = "nsclc" in indication.lower() or "non-small cell" in indication.lower()
 
+        def _record_biomarker_criterion(
+            crit_id: str,
+            param_name: str,
+            description: str,
+            ctype: str,
+            comparator: str,
+            threshold: Any,
+            pattern: str,
+            unit: Optional[str] = None,
+            is_hard: bool = True,
+            review_status: str = "VERIFIED",
+            validation_status: str = "VALIDATED",
+            conflict_details: Optional[str] = None,
+            source_section: str = "Eligibility Criteria",
+        ) -> None:
+            pg, snip = self._find_evidence_location(elig_page_lines, pattern)
+            structured_criteria.append(
+                StructuredCriterion(
+                    criterion_id=crit_id,
+                    description=description,
+                    criterion_type=ctype,
+                    clinical_parameter=param_name,
+                    comparator=comparator,
+                    threshold=threshold,
+                    unit=unit,
+                    is_hard_rule=is_hard,
+                    source_section=source_section,
+                    source_type="PDF_EXTRACTED",
+                    source_page=pg,
+                    source_text=snip,
+                    extraction_method="deterministic_regex",
+                    extraction_confidence=0.95 if validation_status == "VALIDATED" else None,
+                    confidence_calibrated=False,
+                    validation_status=validation_status,
+                    review_status=review_status,
+                    conflict_details=conflict_details,
+                )
+            )
+
         if is_nsclc:
             structured_filters["target_cancer_types"] = ["NSCLC"]
-            if re.search(
-                r"\b(?:egfr\s+(?:sensitizing\s+)?mutation|activating\s+egfr|egfr\s+exon\s*19|egfr\s+wild[-\s]?type)\b",
-                eligibility_text,
-                re.IGNORECASE,
-            ):
+            _record_biomarker_criterion(
+                "CRIT-CANCER", "cancer_type", "Target cancer type: NSCLC", "INCLUSION", "IN",
+                ["NSCLC"], r"\b(?:nsclc|non[-\s]small\s+cell\s+lung)\b", is_hard=True,
+            )
+            # Determine EGFR mutation polarity strictly from inclusion vs exclusion context
+            egfr_mut_pat = (
+                r"\begfr\s+(?:sensitizing\s+|activating\s+)?mutations?\b"
+                r"|\bactivating\s+egfr\b"
+                r"|\begfr\s+exon\s*19\b"
+                r"|\begfr\s+l858r\b"
+                r"|\begfr[-\s]*(?:positive|mutant)\b"
+            )
+            egfr_wt_pat = (
+                r"\begfr\s+wild[-\s]?type\b"
+                r"|\begfr[-\s]*negative\b"
+                r"|\b(?:without|no|negative\s+for|absence\s+of|lack\s+of)\s+(?:documented\s+|known\s+|activating\s+|sensitizing\s+)?egfr\s+(?:sensitizing\s+|activating\s+)?(?:mutations?|exon\s*19|l858r)\b"
+            )
+            egfr_neg_required = False
+            egfr_pos_required = False
+            egfr_source_pat = egfr_mut_pat
+
+            for ex in exclusion:
+                if re.search(egfr_mut_pat, ex, re.IGNORECASE) and not re.search(
+                    r"\begfr\s+wild[-\s]?type\b|\bunless\b|\bexcept\b", ex, re.IGNORECASE
+                ):
+                    egfr_neg_required = True
+                    egfr_source_pat = egfr_mut_pat
+            for inc in inclusion:
+                if re.search(egfr_wt_pat, inc, re.IGNORECASE):
+                    egfr_neg_required = True
+                    egfr_source_pat = egfr_wt_pat
+                elif re.search(egfr_mut_pat, inc, re.IGNORECASE):
+                    egfr_pos_required = True
+                    egfr_source_pat = egfr_mut_pat
+
+            # Fallback when PDF had no segmented Inclusion/Exclusion headings
+            if not inclusion and not exclusion:
+                for ln in eligibility_text.splitlines():
+                    if re.search(egfr_wt_pat, ln, re.IGNORECASE) or re.search(
+                        r"\b(?:exclude|excluded|excluding)\b.*" + egfr_mut_pat, ln, re.IGNORECASE
+                    ):
+                        egfr_neg_required = True
+                        egfr_source_pat = egfr_wt_pat
+                    elif re.search(egfr_mut_pat, ln, re.IGNORECASE):
+                        egfr_pos_required = True
+                        egfr_source_pat = egfr_mut_pat
+
+            if egfr_neg_required and egfr_pos_required:
+                egfr_conflict = (
+                    "Conflicting EGFR mutation rules detected (both mutation-positive inclusion and wild-type/exclusion signals)."
+                )
+                _record_biomarker_criterion(
+                    "CRIT-EGFR-WT", "biomarker_egfr_positive",
+                    "Conflicting EGFR mutation eligibility rules",
+                    "CONFLICT", "UNSPECIFIED", None, egfr_source_pat,
+                    review_status="AMBIGUOUS", validation_status="AMBIGUOUS",
+                    conflict_details=egfr_conflict,
+                )
+                extraction_warnings.append(egfr_conflict)
+            elif egfr_pos_required:
+                pos_warn = (
+                    "Protocol appears to require EGFR mutation-positive disease; automated cohort filtering "
+                    "currently models EGFR wild-type exclusion only, so investigator review is required."
+                )
+                _record_biomarker_criterion(
+                    "CRIT-EGFR-POS", "biomarker_egfr_positive",
+                    "EGFR sensitizing mutation required (review required — not auto-filtered as negative)",
+                    "INCLUSION", "==", True, egfr_source_pat,
+                    review_status="NEEDS_REVIEW", validation_status="UNVALIDATED",
+                    conflict_details=pos_warn, source_section="Inclusion Criteria",
+                )
+                extraction_warnings.append(pos_warn)
+            elif egfr_neg_required:
                 structured_filters["target_biomarker_egfr_negative"] = True
+                _record_biomarker_criterion(
+                    "CRIT-EGFR-WT", "biomarker_egfr_positive",
+                    "EGFR mutation negative (wild-type) required",
+                    "EXCLUSION", "!=", True, egfr_source_pat,
+                    source_section="Exclusion Criteria",
+                )
         elif is_tnbc:
             structured_filters["target_cancer_types"] = ["Breast Cancer", "TNBC", "Triple Negative", "Triple-Negative"]
+            _record_biomarker_criterion(
+                "CRIT-CANCER", "cancer_type", "Target cancer type: TNBC / Breast Cancer", "INCLUSION", "IN",
+                structured_filters["target_cancer_types"], r"\b(?:tnbc|triple[-\s]?negative\s+breast)\b", is_hard=True,
+            )
             if re.search(r"(?:\b(?:her2[-\s]*(?:negative|wild)|triple[-\s]?negative)\b|er[-,\s]*pr[-,\s]*her2[-])", elig_blob, re.IGNORECASE):
                 structured_filters["target_biomarker_her2_negative"] = True
                 structured_filters["target_biomarker_hormone_receptor_negative"] = True
+                _record_biomarker_criterion(
+                    "CRIT-HER2-NEG", "biomarker_her2_positive",
+                    "HER2-negative status required", "EXCLUSION", "!=", True,
+                    r"\b(?:her2[-\s]*(?:negative|wild)|triple[-\s]?negative|er[-,\s]*pr[-,\s]*her2[-])",
+                )
+                _record_biomarker_criterion(
+                    "CRIT-HR-NEG", "biomarker_hr_positive",
+                    "Hormone receptor-negative (ER-/PR-) status required", "EXCLUSION", "!=", True,
+                    r"\b(?:er[-,\s]*pr[-]|triple[-\s]?negative|hormone\s+receptor[-\s]*negative)",
+                )
         elif is_myeloma:
             structured_filters["target_cancer_types"] = ["Multiple Myeloma"]
+            _record_biomarker_criterion(
+                "CRIT-CANCER", "cancer_type", "Target cancer type: Multiple Myeloma", "INCLUSION", "IN",
+                ["Multiple Myeloma"], r"\b(?:multiple\s+)?myeloma\b", is_hard=True,
+            )
             if re.search(r"\bbcma\b", elig_blob, re.IGNORECASE):
                 structured_filters["target_biomarker_bcma_positive"] = True
+                _record_biomarker_criterion(
+                    "CRIT-BCMA-POS", "biomarker_bcma_positive",
+                    "BCMA-positive expression required", "INCLUSION", "==", True, r"\bbcma\b",
+                )
         elif indication != "Unspecified":
             structured_filters["target_cancer_types"] = [indication]
+            _record_biomarker_criterion(
+                "CRIT-CANCER", "cancer_type", f"Target cancer type: {indication}", "INCLUSION", "IN",
+                [indication], re.escape(indication.split("(")[0].strip()), is_hard=True,
+            )
         else:
             missing_domains.append("indication_or_biomarker")
 
-        pdl1_match = re.search(r"pd-?l1\s*(?:tps|cps)?\s*[≥>=]+\s*(\d{1,3})\s*%?", elig_blob, re.IGNORECASE)
-        if pdl1_match:
-            pdl1_val = float(pdl1_match.group(1))
+        # PD-L1: strictly separate TPS vs CPS vs unspecified assay (never conflate CPS with TPS!)
+        pdl1_tps_pat = r"pd-?l1\s+(?:tumor\s+proportion\s+score\s*\(?tps\)?|tps)\s*(?:[≥>]=?|of\s+)\s*(\d{1,3}(?:\.\d+)?)\s*%?"
+        pdl1_cps_pat = r"pd-?l1\s+(?:combined\s+positive\s+score\s*\(?cps\)?|cps)\s*(?:[≥>]=?|of\s+)\s*(\d{1,3}(?:\.\d+)?)\s*%?"
+        pdl1_tps_m = re.search(pdl1_tps_pat, elig_blob, re.IGNORECASE)
+        pdl1_cps_m = re.search(pdl1_cps_pat, elig_blob, re.IGNORECASE)
+        if pdl1_tps_m:
+            pdl1_val = float(pdl1_tps_m.group(1))
             if 0.0 <= pdl1_val <= 100.0:
                 structured_filters["min_pdl1_tps"] = pdl1_val
+                _record_biomarker_criterion(
+                    "CRIT-PDL1", "pdl1_tps_pct", f"PD-L1 TPS >= {pdl1_val:g}%",
+                    "INCLUSION", ">=", pdl1_val, pdl1_tps_pat, unit="%", is_hard=True,
+                )
+        if pdl1_cps_m:
+            cps_val = float(pdl1_cps_m.group(1))
+            if 0.0 <= cps_val <= 100.0:
+                cps_warn = (
+                    f"PD-L1 CPS >= {cps_val:g} detected; Combined Positive Score (CPS) is distinct from "
+                    "Tumor Proportion Score (TPS) and is not mapped to min_pdl1_tps. Investigator review required."
+                )
+                _record_biomarker_criterion(
+                    "CRIT-PDL1-CPS", "pdl1_cps_score",
+                    f"PD-L1 CPS >= {cps_val:g} (distinct from TPS — review required)",
+                    "INCLUSION", ">=", cps_val, pdl1_cps_pat, unit="CPS", is_hard=True,
+                    review_status="NEEDS_REVIEW", validation_status="UNVALIDATED",
+                    conflict_details=cps_warn,
+                )
+                extraction_warnings.append(cps_warn)
+        if not pdl1_tps_m and not pdl1_cps_m:
+            pdl1_unspec_pat = r"pd-?l1\s*(?:expression\s*)?(?:[≥>]=?|of\s+)\s*(\d{1,3}(?:\.\d+)?)\s*%?"
+            pdl1_unspec_m = re.search(pdl1_unspec_pat, elig_blob, re.IGNORECASE)
+            if pdl1_unspec_m:
+                u_val = float(pdl1_unspec_m.group(1))
+                if 0.0 <= u_val <= 100.0:
+                    unspec_warn = (
+                        f"PD-L1 >= {u_val:g} detected without specifying TPS vs CPS assay; "
+                        "not assumed to be TPS. Investigator review required."
+                    )
+                    _record_biomarker_criterion(
+                        "CRIT-PDL1", "pdl1_tps_pct",
+                        f"PD-L1 >= {u_val:g} (assay TPS vs CPS unspecified — review required)",
+                        "INCLUSION", ">=", u_val, pdl1_unspec_pat, unit=None, is_hard=True,
+                        review_status="NEEDS_REVIEW", validation_status="AMBIGUOUS",
+                        conflict_details=unspec_warn,
+                    )
+                    extraction_warnings.append(unspec_warn)
 
         if not inclusion:
             missing_domains.append("inclusion_criteria")
@@ -1200,6 +1506,11 @@ class ProtocolPDFParser:
                             return
                         target_crit = next((c for c in structured_criteria if c.criterion_id == crit_id), None)
                         if target_crit and target_crit.validation_status == "AMBIGUOUS":
+                            return
+                        if any(
+                            c.clinical_parameter == param_name and c.validation_status == "AMBIGUOUS"
+                            for c in structured_criteria
+                        ):
                             return
                         if existing_val is not None and existing_val == ai_val:
                             return
@@ -1262,8 +1573,10 @@ class ProtocolPDFParser:
                         "CRIT-AGE", "min_age", ai_data.get("min_age"), structured_filters.get("min_age"),
                         lambda v: f"Age >= {v} years (AI-extracted)", "age", ">=", "years"
                     )
-                    if ai_data.get("max_age") is not None and structured_filters.get("max_age") is None:
-                        structured_filters["max_age"] = ai_data["max_age"]
+                    _apply_ai_criterion(
+                        "CRIT-MAX-AGE", "max_age", ai_data.get("max_age"), structured_filters.get("max_age"),
+                        lambda v: f"Age <= {v} years (AI-extracted)", "age", "<=", "years"
+                    )
                     _apply_ai_criterion(
                         "CRIT-CNS", "allow_stable_brain_mets", ai_data.get("allow_stable_brain_mets"), structured_filters.get("allow_stable_brain_mets"),
                         lambda v: (
@@ -1603,6 +1916,65 @@ class ProtocolPDFParser:
 
     # ── Optional Semantic Extraction via Gemini API ──────────────────────────
 
+    @staticmethod
+    def _select_high_signal_excerpt(full_text: str, budget: int = 14000) -> str:
+        """
+        C-10 fix: Selects high-signal protocol sections across the entire document
+        (including middle pages where Eligibility Criteria and Schedule of Assessments
+        typically reside) instead of blindly slicing only the head and tail.
+        """
+        text = (full_text or "").strip()
+        if len(text) <= budget:
+            return text
+
+        chunk_size = 1800
+        chunks: list[tuple[int, str]] = [
+            (i, text[i : i + chunk_size]) for i in range(0, len(text), chunk_size)
+        ]
+        if not chunks:
+            return text[:budget]
+
+        signal_weights: list[tuple[re.Pattern[str], int]] = [
+            (re.compile(r"\binclusion\s+criteria\b|\bkey\s+inclusion\b", re.IGNORECASE), 12),
+            (re.compile(r"\bexclusion\s+criteria\b|\bkey\s+exclusion\b", re.IGNORECASE), 12),
+            (re.compile(r"\bschedule\s+of\s+(?:assessments|events|activities|procedures)\b|\bsoa\b", re.IGNORECASE), 12),
+            (re.compile(r"\beligibility\b", re.IGNORECASE), 8),
+            (re.compile(r"\bsynopsis\b|\bprotocol\s+summary\b|\bstudy\s+design\b", re.IGNORECASE), 6),
+            (re.compile(r"\becog\b|\begfr\b|\bbilirubin\b|\bplatelets?\b|\bhemoglobin\b|\banc\b", re.IGNORECASE), 5),
+            (re.compile(r"\bpd-l1\b|\begfr\s+(?:mutation|wild)|\bher2\b|\balk\b|\bkras\b|\bbcma\b", re.IGNORECASE), 5),
+            (re.compile(r"\bweek\s+\d+\b|\bcycle\s+\d+\b|\bscreening\b|\bbiopsy\b|\bct\s+scan\b|\bmri\b", re.IGNORECASE), 4),
+            (re.compile(r"\bbrain\s+metastas|\bcns\b|\bautoimmune\b|\bnyha\b", re.IGNORECASE), 4),
+        ]
+
+        selected_indices: set[int] = {0}  # Always retain title/synopsis start
+        scored: list[tuple[int, int]] = []
+        for idx, (_, chunk) in enumerate(chunks):
+            if idx == 0:
+                continue
+            score = sum(weight for pat, weight in signal_weights if pat.search(chunk))
+            # Mild preference for chunks containing multiple numeric thresholds / visit markers
+            score += min(4, len(re.findall(r"\b(?:week|day|cycle)\s*\d+\b", chunk, re.IGNORECASE)))
+            scored.append((score, idx))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        used = len(chunks[0][1])
+        for score, idx in scored:
+            if score <= 0 and len(selected_indices) >= 2:
+                continue
+            c_len = len(chunks[idx][1])
+            if used + c_len + 16 > budget:
+                continue
+            selected_indices.add(idx)
+            used += c_len + 16
+
+        # If budget still has room and tail wasn't picked, include closing summary chunk
+        last_idx = len(chunks) - 1
+        if last_idx not in selected_indices and used + len(chunks[last_idx][1]) + 16 <= budget:
+            selected_indices.add(last_idx)
+
+        ordered = [chunks[i][1] for i in sorted(selected_indices)]
+        return "\n...\n".join(ordered)[:budget]
+
     def _try_gemini_semantic_extract(self, full_text: str, filename: str) -> Optional[dict[str, Any]]:
         """
         Uses configured Gemini API to recover structured Schedule of Assessments & eligibility fields
@@ -1610,6 +1982,7 @@ class ProtocolPDFParser:
         Returns None cleanly when Gemini is disabled or returns invalid structure.
         """
         try:
+            from app.core.deid import redact_phi_with_report
             from app.engine.assistant_engine import (
                 GeminiProviderError,
                 _build_genai_client,
@@ -1625,9 +1998,10 @@ class ProtocolPDFParser:
         except Exception:
             return None
 
-        excerpt = (full_text or "").strip()
-        if len(excerpt) > 14000:
-            excerpt = excerpt[:7500] + "\n...\n" + excerpt[-6500:]
+        excerpt = self._select_high_signal_excerpt(full_text, budget=14000)
+        excerpt, redacted_cats = redact_phi_with_report(excerpt)
+        if redacted_cats:
+            logger.info("Redacted potential PHI categories before Gemini PDF extraction: %s", redacted_cats)
 
         allowed_keys = list(STANDARD_PROCEDURE_CATALOG.keys())
         prompt = (

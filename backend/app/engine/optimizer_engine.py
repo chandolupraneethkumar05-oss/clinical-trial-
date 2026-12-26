@@ -231,12 +231,13 @@ class ProtocolOptimizationAdvisor:
 
         # ── 3. Stable Treated Central Nervous System (CNS) Metastases ────────
         allow_brain_mets = filters.get("allow_stable_brain_mets")
-        has_cns_exclusion = any(
-            "cns" in crit.lower() or "brain" in crit.lower()
+        has_blanket_cns_exclusion = any(
+            ("cns" in crit.lower() or "brain" in crit.lower())
+            and not any(tok in crit.lower() for tok in ("untreated", "symptomatic", "active", "stable treated", "treated and stable"))
             for crit in protocol.eligibility.exclusion_criteria
         )
 
-        if allow_brain_mets is False or has_cns_exclusion:
+        if allow_brain_mets is False or (allow_brain_mets is None and has_blanket_cns_exclusion):
             test_filters = copy.deepcopy(filters)
             test_filters["allow_stable_brain_mets"] = True
             rel_stats = _compute_demographic_counts(test_filters)
@@ -272,7 +273,7 @@ class ProtocolOptimizationAdvisor:
                         "Maintenance of systemic corticosteroid dose <= 10 mg prednisone equivalent daily",
                     ],
                     filter_mutations={"allow_stable_brain_mets": True, "exclude_active_brain_mets": True},
-                    is_recommended=True,
+                    is_recommended=lift_count > 0,
                 )
             )
 
@@ -530,7 +531,6 @@ class ProtocolOptimizationAdvisor:
                 new_crit = StructuredCriterion(
                     criterion_id="CRIT-EGFR",
                     criterion_type="INCLUSION",
-                    category="Renal Function",
                     description=f"{proposed_clause} (eGFR >= {validated_egfr:g} mL/min/1.73m2; {amendment_id})",
                     clinical_parameter="egfr_ml_min",
                     comparator=egfr_comparator,
@@ -568,7 +568,6 @@ class ProtocolOptimizationAdvisor:
                 new_crit = StructuredCriterion(
                     criterion_id="CRIT-CNS",
                     criterion_type="EXCLUSION",
-                    category="CNS Involvement",
                     description=f"{proposed_clause} ({amendment_id})",
                     clinical_parameter="has_active_brain_mets",
                     comparator="!=",
@@ -589,13 +588,16 @@ class ProtocolOptimizationAdvisor:
         elif target.category == "TELEHEALTH_PK":
             for v in updated_protocol.visits:
                 for p in v.procedures:
-                    if (
-                        "dense" in p.name.lower()
-                        or "serial" in p.name.lower()
-                        or p.estimated_duration_minutes >= 300
-                    ):
+                    p_lower = p.name.lower()
+                    is_pk_like = "dense" in p_lower or "serial" in p_lower or "pk" in p_lower
+                    if is_pk_like or p.estimated_duration_minutes >= 300:
                         p.estimated_duration_minutes = 60
-                        p.name = "Baseline Clinic Infusion + Decentralized In-Home Serial PK"
+                        p.invasiveness_weight = min(p.invasiveness_weight, 3.0)
+                        p.fasting_required = False
+                        if is_pk_like:
+                            p.name = "Baseline Clinic Infusion + Decentralized In-Home Serial PK"
+                        elif "(decentralized" not in p_lower:
+                            p.name = f"{p.name} (Decentralized Follow-Up)"
 
         updated_protocol.eligibility.has_conflicting_criteria = any(
             c.review_status == "AMBIGUOUS" or c.criterion_type == "CONFLICT" or bool(c.conflict_details)

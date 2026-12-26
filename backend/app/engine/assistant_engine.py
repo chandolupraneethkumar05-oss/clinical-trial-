@@ -1391,13 +1391,23 @@ def generate_chat_reply(
             angle=angle,
         )
 
+        from app.core.deid import redact_phi_with_report
+
+        redacted_categories: set[str] = set()
         turn_lines: list[str] = []
         for msg in (history or [])[-8:]:
             role_tag = "User" if str(msg.get("role", "")).lower() == "user" else "Assistant"
             text_val = str(msg.get("content", "")).strip()[:600]
             if text_val:
+                if role_tag == "User":
+                    text_val, cats = redact_phi_with_report(text_val)
+                    redacted_categories.update(cats)
                 turn_lines.append(f"{role_tag}: {text_val}")
-        turn_lines.append(f"User: {question.strip()}")
+        clean_question, q_cats = redact_phi_with_report(question.strip())
+        redacted_categories.update(q_cats)
+        if redacted_categories:
+            logger.info("Redacted potential PHI categories before Gemini chat call: %s", sorted(redacted_categories))
+        turn_lines.append(f"User: {clean_question}")
         prompt_text = "\n".join(turn_lines)
 
         response, used_model = _generate_with_model_fallback(
@@ -1481,6 +1491,11 @@ def generate_voice_reply(
     Transcribes and answers an audio voice query using Gemini multimodal input.
     Raises AssistantUnavailableError when GEMINI_API_KEY is not configured.
     Raises GeminiProviderError when Gemini fails or returns malformed output.
+
+    Privacy notice: Raw audio bytes cannot be regex-scrubbed prior to cloud
+    transcription. Do not submit recordings containing patient PHI unless a
+    BAA-covered endpoint is configured. Returned transcript text is scrubbed
+    before downstream glossary logging/matching metadata.
     """
     if not is_gemini_configured():
         raise AssistantUnavailableError(

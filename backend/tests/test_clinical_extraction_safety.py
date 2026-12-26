@@ -1156,3 +1156,219 @@ def test_amendment_duckdb_persistence_failure_rolls_back_atomically_and_returns_
         assert verify_after.status_code == 200 and verify_after.json()["valid"] is True
     finally:
         _cleanup_temp_uploaded_protocol(proto_id)
+
+
+# ── Group 1 Regression Tests (C-1 through C-5) ───────────────────────────────
+
+def test_egfr_mutation_polarity_inclusion_vs_exclusion_vs_conflict():
+    # C-1a: EGFR mutation REQUIRED in inclusion must NEVER invert to target_biomarker_egfr_negative=True
+    pos_pdf = _build_pdf_bytes([[
+        "Phase III Study of Osimertinib in EGFR-Mutant Metastatic NSCLC",
+        "Inclusion Criteria:",
+        "1. Adults age >= 18 years with Stage IV NSCLC.",
+        "2. Documented EGFR sensitizing mutation (EGFR exon 19 deletion or L858R).",
+        "3. ECOG <= 1 and eGFR >= 50 mL/min.",
+        "Exclusion Criteria:",
+        "1. Active CNS metastases.",
+    ]])
+    pos_parsed = ProtocolPDFParser().parse(pos_pdf, "nsclc_egfr_pos.pdf")
+    assert "target_biomarker_egfr_negative" not in pos_parsed.eligibility.structured_filters
+    by_id_pos = {c.criterion_id: c for c in pos_parsed.eligibility.criteria}
+    assert "CRIT-EGFR-POS" in by_id_pos
+    assert by_id_pos["CRIT-EGFR-POS"].review_status == "NEEDS_REVIEW"
+    assert pos_parsed.eligibility.has_unverified_criteria is True
+
+    # C-1b: EGFR mutation EXCLUDED must set target_biomarker_egfr_negative=True with provenance
+    neg_pdf = _build_pdf_bytes([[
+        "Phase III Study of Immunotherapy in Metastatic NSCLC",
+        "Inclusion Criteria:",
+        "1. Adults age >= 18 years with Stage IV NSCLC.",
+        "2. ECOG <= 1 and eGFR >= 50 mL/min.",
+        "Exclusion Criteria:",
+        "1. Documented EGFR sensitizing mutation or ALK rearrangement.",
+    ]])
+    neg_parsed = ProtocolPDFParser().parse(neg_pdf, "nsclc_egfr_neg.pdf")
+    assert neg_parsed.eligibility.structured_filters.get("target_biomarker_egfr_negative") is True
+    by_id_neg = {c.criterion_id: c for c in neg_parsed.eligibility.criteria}
+    assert by_id_neg["CRIT-EGFR-WT"].source_type == "PDF_EXTRACTED"
+    assert by_id_neg["CRIT-EGFR-WT"].source_page == 1
+
+    # C-1c: Conflicting EGFR inclusion + exclusion must emit CONFLICT/AMBIGUOUS
+    conf_pdf = _build_pdf_bytes([[
+        "Phase III Conflicting EGFR NSCLC Protocol",
+        "Inclusion Criteria:",
+        "1. Must harbor EGFR exon 19 deletion mutation.",
+        "Exclusion Criteria:",
+        "1. Known EGFR sensitizing mutation.",
+    ]])
+    conf_parsed = ProtocolPDFParser().parse(conf_pdf, "nsclc_egfr_conflict.pdf")
+    assert "target_biomarker_egfr_negative" not in conf_parsed.eligibility.structured_filters
+    by_id_conf = {c.criterion_id: c for c in conf_parsed.eligibility.criteria}
+    assert by_id_conf["CRIT-EGFR-WT"].criterion_type == "CONFLICT"
+    assert by_id_conf["CRIT-EGFR-WT"].review_status == "AMBIGUOUS"
+
+
+def test_total_bilirubin_units_uln_vs_mg_dl_vs_unitless_vs_conflict():
+    # C-2a: Explicit x ULN must NOT be stored as mg/dL
+    uln_pdf = _build_pdf_bytes([[
+        "Phase III NSCLC Study",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC, ECOG <= 1.",
+        "2. Total bilirubin <= 1.5 x ULN and ALT <= 2.5 x ULN.",
+    ]])
+    uln_parsed = ProtocolPDFParser().parse(uln_pdf, "bili_uln.pdf")
+    assert "max_total_bilirubin" not in uln_parsed.eligibility.structured_filters
+    assert uln_parsed.eligibility.structured_filters["max_total_bilirubin_multiplier"] == 1.5
+    bili_uln = next(c for c in uln_parsed.eligibility.criteria if c.criterion_id == "CRIT-BILI")
+    assert bili_uln.unit == "x ULN"
+    assert bili_uln.source_page == 1
+
+    # C-2b: Explicit mg/dL stores max_total_bilirubin
+    mg_pdf = _build_pdf_bytes([[
+        "Phase III NSCLC Study",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC, ECOG <= 1.",
+        "2. Total bilirubin <= 1.5 mg/dL.",
+    ]])
+    mg_parsed = ProtocolPDFParser().parse(mg_pdf, "bili_mg.pdf")
+    assert mg_parsed.eligibility.structured_filters["max_total_bilirubin"] == 1.5
+    assert "max_total_bilirubin_multiplier" not in mg_parsed.eligibility.structured_filters
+    bili_mg = next(c for c in mg_parsed.eligibility.criteria if c.criterion_id == "CRIT-BILI")
+    assert bili_mg.unit == "mg/dL"
+
+    # C-2c: Unitless bilirubin stays out of structured_filters and demands review
+    bare_pdf = _build_pdf_bytes([[
+        "Phase III NSCLC Study",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC, Total bilirubin <= 1.5.",
+    ]])
+    bare_parsed = ProtocolPDFParser().parse(bare_pdf, "bili_bare.pdf")
+    assert "max_total_bilirubin" not in bare_parsed.eligibility.structured_filters
+    assert "max_total_bilirubin_multiplier" not in bare_parsed.eligibility.structured_filters
+    bili_bare = next(c for c in bare_parsed.eligibility.criteria if c.criterion_id == "CRIT-BILI")
+    assert bili_bare.review_status == "NEEDS_REVIEW"
+    assert bili_bare.validation_status == "AMBIGUOUS"
+
+    # C-2d: Conflicting mg/dL vs x ULN emits CONFLICT/AMBIGUOUS
+    conf_pdf = _build_pdf_bytes([[
+        "Phase III NSCLC Study",
+        "Inclusion Criteria:",
+        "1. Total bilirubin <= 1.5 mg/dL.",
+        "2. Hepatic safety: bilirubin <= 2.0 x ULN.",
+    ]])
+    conf_parsed = ProtocolPDFParser().parse(conf_pdf, "bili_conflict.pdf")
+    assert "max_total_bilirubin" not in conf_parsed.eligibility.structured_filters
+    assert "max_total_bilirubin_multiplier" not in conf_parsed.eligibility.structured_filters
+    bili_conf = next(c for c in conf_parsed.eligibility.criteria if c.criterion_id == "CRIT-BILI")
+    assert bili_conf.criterion_type == "CONFLICT"
+    assert bili_conf.review_status == "AMBIGUOUS"
+
+
+def test_pdl1_cps_never_conflated_with_tps_and_unspecified_requires_review():
+    # C-3a: CPS must NOT map to min_pdl1_tps
+    cps_pdf = _build_pdf_bytes([[
+        "Phase II Study in Triple-Negative Breast Cancer (TNBC)",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV TNBC.",
+        "2. PD-L1 CPS >= 10 by IHC 22C3 assay.",
+    ]])
+    cps_parsed = ProtocolPDFParser().parse(cps_pdf, "tnbc_cps.pdf")
+    assert "min_pdl1_tps" not in cps_parsed.eligibility.structured_filters
+    cps_crit = next(c for c in cps_parsed.eligibility.criteria if c.criterion_id == "CRIT-PDL1-CPS")
+    assert cps_crit.threshold == 10.0
+    assert cps_crit.unit == "CPS"
+    assert cps_crit.review_status == "NEEDS_REVIEW"
+
+    # C-3b: Explicit TPS maps to min_pdl1_tps with provenance
+    tps_pdf = _build_pdf_bytes([[
+        "Phase III Study in Metastatic NSCLC",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC.",
+        "2. PD-L1 TPS >= 50%.",
+    ]])
+    tps_parsed = ProtocolPDFParser().parse(tps_pdf, "nsclc_tps.pdf")
+    assert tps_parsed.eligibility.structured_filters["min_pdl1_tps"] == 50.0
+    tps_crit = next(c for c in tps_parsed.eligibility.criteria if c.criterion_id == "CRIT-PDL1")
+    assert tps_crit.unit == "%"
+    assert tps_crit.source_page == 1
+
+    # C-3c: Unspecified PD-L1 >= 20% must NOT assume TPS
+    unspec_pdf = _build_pdf_bytes([[
+        "Phase III Study in Metastatic NSCLC",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC.",
+        "2. Tumor PD-L1 >= 20%.",
+    ]])
+    unspec_parsed = ProtocolPDFParser().parse(unspec_pdf, "nsclc_pdl1_unspec.pdf")
+    assert "min_pdl1_tps" not in unspec_parsed.eligibility.structured_filters
+    u_crit = next(c for c in unspec_parsed.eligibility.criteria if c.criterion_id == "CRIT-PDL1")
+    assert u_crit.review_status == "NEEDS_REVIEW"
+    assert u_crit.validation_status == "AMBIGUOUS"
+
+
+def test_lab_provenance_and_conflicts_preserved_in_structured_criteria():
+    # C-4: Conflicting ANC thresholds must emit CONFLICT/AMBIGUOUS and drop min_anc
+    pdf = _build_pdf_bytes([[
+        "Phase III NSCLC Study",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years, Stage IV NSCLC, ECOG <= 1.",
+        "2. ANC >= 1500/uL, Platelets >= 100,000/uL, Hemoglobin >= 9.0 g/dL, ALT <= 2.5 x ULN.",
+        "3. Alternate arm requires ANC >= 1000/uL.",
+    ]])
+    parsed = ProtocolPDFParser().parse(pdf, "lab_conflicts.pdf")
+    by_id = {c.criterion_id: c for c in parsed.eligibility.criteria}
+    assert "min_anc" not in parsed.eligibility.structured_filters
+    assert by_id["CRIT-ANC"].criterion_type == "CONFLICT"
+    assert by_id["CRIT-ANC"].review_status == "AMBIGUOUS"
+    assert by_id["CRIT-ANC"].conflict_details
+    for cid in ("CRIT-PLT", "CRIT-HGB", "CRIT-ALT", "CRIT-CANCER"):
+        assert cid in by_id
+        assert by_id[cid].source_type == "PDF_EXTRACTED"
+        assert by_id[cid].source_page == 1
+        assert by_id[cid].source_text
+
+
+def test_gemini_max_age_routes_through_provenance_and_respects_age_conflict(monkeypatch):
+    # C-5a: Gemini-extracted max_age gets AI_EXTRACTED / NEEDS_REVIEW provenance
+    pdf = _build_pdf_bytes([[
+        "Phase II Open-Label Oncology Trial With Narrative Schedule",
+        "This study enrolls adults aged 18 or older with solid tumors for a multi-cycle outpatient treatment plan.",
+        "Participants attend clinic every three weeks for vitals, safety laboratories, and disease restaging scans.",
+    ]])
+    monkeypatch.setattr(
+        ProtocolPDFParser,
+        "_try_gemini_semantic_extract",
+        lambda self, full_text, filename: {
+            "_used_model": "gemini-test",
+            "title": "Narrative Oncology Study",
+            "phase": "Phase II",
+            "indication": "NSCLC",
+            "inclusion_criteria": ["Age >= 18 and <= 75 years"],
+            "exclusion_criteria": [],
+            "min_age": 18,
+            "max_age": 75,
+            "min_egfr": 50.0,
+            "max_ecog": 1,
+            "allow_stable_brain_mets": True,
+            "visits": [],
+        },
+    )
+    parsed = ProtocolPDFParser().parse(pdf, "gemini_max_age.pdf")
+    assert parsed.eligibility.structured_filters["max_age"] == 75
+    by_id = {c.criterion_id: c for c in parsed.eligibility.criteria}
+    assert "CRIT-MAX-AGE" in by_id
+    assert by_id["CRIT-MAX-AGE"].source_type == "AI_EXTRACTED"
+    assert by_id["CRIT-MAX-AGE"].validation_status == "AI_EXTRACTED"
+    assert by_id["CRIT-MAX-AGE"].review_status == "NEEDS_REVIEW"
+
+    # C-5b: Ambiguous regex age conflict blocks Gemini max_age override
+    conflict_pdf = _build_pdf_bytes([[
+        "Phase II NSCLC Study With Age Conflict",
+        "Inclusion Criteria:",
+        "1. Age >= 18 years and age >= 21 years.",
+        "Additional prose describing clinic schedules across twelve weeks for participants receiving standard therapy.",
+    ]])
+    parsed_conflict = ProtocolPDFParser().parse(conflict_pdf, "gemini_age_conflict.pdf")
+    assert "max_age" not in parsed_conflict.eligibility.structured_filters
+    assert "min_age" not in parsed_conflict.eligibility.structured_filters
+    assert parsed_conflict.eligibility.has_conflicting_criteria is True

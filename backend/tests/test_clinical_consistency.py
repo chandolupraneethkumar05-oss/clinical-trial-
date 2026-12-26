@@ -787,3 +787,125 @@ def test_multi_indication_cohort_generator_and_patient_screening_biomarkers(pati
     assert matches["PS-ONC-2026-003"]["match_status"] == "PRELIMINARY_MATCH"
     assert matches["PS-ONC-2026-001"]["match_status"] == "NOT_ELIGIBLE"
     assert matches["PS-ONC-2026-002"]["match_status"] == "NOT_ELIGIBLE"
+
+
+def test_total_bilirubin_multiplier_parity_between_individual_and_cohort_engines():
+    # C-2: 1.5 x ULN (ref 1.2 mg/dL) = 1.8 mg/dL -> 1.7 mg/dL PASS, 1.9 mg/dL FAIL
+    from app.engine.eligibility import compute_max_total_bilirubin_mg_dl, evaluate_patient_against_criteria
+
+    crit_uln = CohortFilterCriteria(max_total_bilirubin_multiplier=1.5)
+    max_bili, desc = compute_max_total_bilirubin_mg_dl(crit_uln)
+    assert max_bili == 1.8
+    assert "1.5x ULN" in (desc or "")
+
+    class _Pat:
+        def __init__(self, bili: float):
+            self.total_bilirubin = bili
+
+    ev_pass, _, _ = evaluate_patient_against_criteria(_Pat(1.7), crit_uln)
+    assert ev_pass[0].status == "PASS"
+    assert ev_pass[0].clinical_parameter == "total_bilirubin_mg_dl"
+
+    ev_fail, _, _ = evaluate_patient_against_criteria(_Pat(1.9), crit_uln)
+    assert ev_fail[0].status == "FAIL"
+
+    # Cohort engine SQL matches individual engine on exact same multiplier filter
+    from app.db.duckdb_client import db_client
+    from app.engine.cohort_simulator import cohort_engine
+    funnel = cohort_engine.simulate_eligibility_funnel(crit_uln)
+    with db_client.get_connection() as conn:
+        expected_cnt = conn.execute("SELECT count(*) FROM patients WHERE total_bilirubin <= 1.8").fetchone()[0]
+    assert funnel["final_eligible_count"] == expected_cnt
+
+    # Canonical NSCLC template now reflects its own "Total bilirubin <= 1.5 x ULN" text
+    from app.api.routes_protocol import get_canonical_nsclc_sample_protocol
+    nsclc = get_canonical_nsclc_sample_protocol()
+    assert nsclc.eligibility.structured_filters.get("max_total_bilirubin_multiplier") == 1.5
+    assert "max_total_bilirubin" not in nsclc.eligibility.structured_filters
+
+
+def test_patient_screening_links_all_structured_criteria_via_canonical_parameter():
+    # C-6 / P1-2: Primary Cancer Diagnosis, Platelet Count, Prior Lines, and EGFR Mutation Status
+    # must link directly to their StructuredCriterion provenance even without criteria_verified_at.
+    from app.api.routes_patient import PatientScreeningInput, evaluate_patient_against_protocol
+    from app.models.protocol import ClinicalTrialProtocol, ProtocolEligibilityCriteria, StructuredCriterion
+
+    proto = ClinicalTrialProtocol(
+        protocol_id="PS-EXT-LINK-TEST-01",
+        title="Linking Verification Protocol",
+        phase="Phase III",
+        indication="NSCLC",
+        extraction_status="extracted",
+        eligibility=ProtocolEligibilityCriteria(
+            structured_filters={
+                "target_cancer_types": ["NSCLC"],
+                "min_platelets": 100.0,
+                "max_prior_lines": 1,
+                "target_biomarker_egfr_negative": True,
+            },
+            criteria=[
+                StructuredCriterion(
+                    criterion_id="CRIT-CANCER",
+                    description="Target cancer: NSCLC",
+                    clinical_parameter="cancer_type",
+                    source_type="PDF_EXTRACTED",
+                    source_page=3,
+                    source_text="Histologically confirmed NSCLC",
+                    review_status="VERIFIED",
+                    validation_status="VALIDATED",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-PLT",
+                    description="Platelets >= 100",
+                    clinical_parameter="platelets_k_ul",
+                    source_type="PDF_EXTRACTED",
+                    source_page=4,
+                    source_text="Platelets >= 100,000/uL",
+                    review_status="VERIFIED",
+                    validation_status="VALIDATED",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-PRIOR",
+                    description="Prior lines <= 1",
+                    clinical_parameter="prior_lines",
+                    source_type="PDF_EXTRACTED",
+                    source_page=5,
+                    source_text="No more than 1 prior systemic therapy",
+                    review_status="VERIFIED",
+                    validation_status="VALIDATED",
+                ),
+                StructuredCriterion(
+                    criterion_id="CRIT-EGFR-WT",
+                    description="EGFR mutation negative",
+                    clinical_parameter="biomarker_egfr_positive",
+                    source_type="PDF_EXTRACTED",
+                    source_page=6,
+                    source_text="Documented EGFR sensitizing mutation excluded",
+                    review_status="VERIFIED",
+                    validation_status="VALIDATED",
+                ),
+            ],
+        ),
+    )
+
+    patient = PatientScreeningInput(
+        age=60,
+        primary_cancer_type="NSCLC - Adenocarcinoma",
+        cancer_stage="Stage IV",
+        ecog_score=1,
+        egfr_ml_min=70.0,
+        platelets=180.0,
+        prior_lines=1,
+        has_egfr_sensitizing_mutation=False,
+    )
+    res = evaluate_patient_against_protocol(patient, proto)
+    by_name = {c.criterion: c for c in res.criteria_breakdown}
+
+    assert by_name["Primary Cancer Diagnosis"].source_page == 3
+    assert by_name["Primary Cancer Diagnosis"].source_type == "PDF_EXTRACTED"
+    assert by_name["Platelet Count"].source_page == 4
+    assert by_name["Platelet Count"].source_type == "PDF_EXTRACTED"
+    assert by_name["Prior Lines of Systemic Therapy"].source_page == 5
+    assert by_name["Prior Lines of Systemic Therapy"].source_type == "PDF_EXTRACTED"
+    assert by_name["EGFR Mutation Status"].source_page == 6
+    assert by_name["EGFR Mutation Status"].source_type == "PDF_EXTRACTED"

@@ -7,7 +7,7 @@ import numpy as np
 from typing import Any
 from app.db.duckdb_client import db_client
 from app.models.patient import CohortFilterCriteria
-from app.engine.eligibility import compute_max_alt_u_l
+from app.engine.eligibility import compute_max_alt_u_l, compute_max_total_bilirubin_mg_dl
 
 
 class CohortSimulationEngine:
@@ -86,9 +86,10 @@ class CohortSimulationEngine:
             if criteria.min_egfr is not None:
                 clauses.append("egfr_ml_min >= ?")
                 params.append(criteria.min_egfr)
-            if criteria.max_total_bilirubin is not None:
+            max_bili, _ = compute_max_total_bilirubin_mg_dl(criteria)
+            if max_bili is not None:
                 clauses.append("total_bilirubin <= ?")
-                params.append(criteria.max_total_bilirubin)
+                params.append(max_bili)
             if max_alt is not None:
                 clauses.append("alt_u_l <= ?")
                 params.append(max_alt)
@@ -119,6 +120,15 @@ class CohortSimulationEngine:
             if criteria.min_pdl1_tps is not None:
                 clauses.append("pdl1_tps_percent >= ?")
                 params.append(criteria.min_pdl1_tps)
+            if criteria.exclude_alk_rearrangement is True:
+                clauses.append("alk_rearrangement = FALSE")
+            if criteria.require_kras_g12c is True:
+                clauses.append("kras_g12c = TRUE")
+            if criteria.exclude_prior_checkpoint_inhibitor is True:
+                clauses.append("prior_checkpoint_inhibitor = FALSE")
+            if criteria.max_nyha_class is not None:
+                clauses.append("nyha_heart_failure_class <= ?")
+                params.append(criteria.max_nyha_class)
 
         where_sql = " AND ".join(clauses) if clauses else "1 = 1"
         query = f"SELECT count(*) FROM patients WHERE {where_sql}"
@@ -202,15 +212,18 @@ class CohortSimulationEngine:
                     }
                 )
 
-            if criteria.max_total_bilirubin is not None:
-                proposed_bili = 2.0 if criteria.max_total_bilirubin < 2.0 else round(criteria.max_total_bilirubin + 0.5, 1)
-                crit_bili = criteria.model_copy(update={"max_total_bilirubin": proposed_bili})
+            max_bili, bili_rule_desc = compute_max_total_bilirubin_mg_dl(criteria)
+            if max_bili is not None and bili_rule_desc is not None:
+                proposed_bili = 2.0 if max_bili < 2.0 else round(max_bili + 0.5, 1)
+                crit_bili = criteria.model_copy(
+                    update={"max_total_bilirubin": proposed_bili, "max_total_bilirubin_multiplier": None}
+                )
                 q_bili, p_bili = self._build_filter_query(crit_bili, stage_level=4)
                 bili_gain = conn.execute(q_bili, p_bili).fetchone()[0] - final_eligible
                 opportunities.append(
                     {
                         "parameter": "Total Bilirubin",
-                        "current_rule": f"Bilirubin <= {criteria.max_total_bilirubin} mg/dL",
+                        "current_rule": f"Bilirubin {bili_rule_desc}",
                         "proposed_relaxation": f"Bilirubin <= {proposed_bili} mg/dL",
                         "additional_candidates": bili_gain,
                         "relative_gain_percent": round((bili_gain / max(1, final_eligible)) * 100, 1),

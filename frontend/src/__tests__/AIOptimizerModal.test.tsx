@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { AIOptimizerModal } from '../components/AIOptimizerModal';
 import type { ClinicalProtocol } from '../types/protocol';
 import type { ProtocolAmendmentProposal } from '../types/amendment';
@@ -58,6 +58,10 @@ const PROPOSAL_AMD01: ProtocolAmendmentProposal = {
 describe('AIOptimizerModal persistence and verification safety', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
   });
 
   it('passes explicit approvedProposal and displays Applied to Session + NEEDS_REVIEW banner for session templates', async () => {
@@ -153,5 +157,85 @@ describe('AIOptimizerModal persistence and verification safety', () => {
       expect(screen.getByRole('alert').textContent).toContain('transaction rolled back');
     });
     expect(screen.queryByText(/Persisted in DuckDB/i)).toBeNull();
+  });
+
+  it('uses non-additive max metrics with candidates label and chains protocol state in Apply All (C-7 & C-8)', async () => {
+    const PROPOSAL_AMD03: ProtocolAmendmentProposal = {
+      ...PROPOSAL_AMD01,
+      amendment_id: 'AMD-03',
+      category: 'STABLE_CNS',
+      title: 'Permit Treated & Asymptomatic Brain Metastases',
+      candidate_yield_lift: 22,
+      pbi_reduction_points: 4.5,
+      estimated_accrual_acceleration_months: 2.0,
+      filter_mutations: { allow_stable_brain_mets: true, exclude_active_brain_mets: true },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(JSON.stringify([PROPOSAL_AMD01, PROPOSAL_AMD03]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const updatedAfterFirst: ClinicalProtocol = {
+      ...BASE_PROTOCOL,
+      eligibility: {
+        ...BASE_PROTOCOL.eligibility,
+        structured_filters: { ...BASE_PROTOCOL.eligibility.structured_filters, min_egfr: 45 },
+      },
+    };
+    const updatedAfterSecond: ClinicalProtocol = {
+      ...updatedAfterFirst,
+      eligibility: {
+        ...updatedAfterFirst.eligibility,
+        structured_filters: {
+          ...updatedAfterFirst.eligibility.structured_filters,
+          allow_stable_brain_mets: true,
+        },
+      },
+    };
+
+    const onApply = vi
+      .fn()
+      .mockResolvedValueOnce(updatedAfterFirst)
+      .mockResolvedValueOnce(updatedAfterSecond);
+
+    render(
+      <AIOptimizerModal
+        isOpen={true}
+        onClose={vi.fn()}
+        protocol={BASE_PROTOCOL}
+        onApplyAmendment={onApply}
+        appliedAmendmentIds={[]}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(PROPOSAL_AMD01.title)).toBeTruthy();
+      expect(screen.getByText(PROPOSAL_AMD03.title)).toBeTruthy();
+    });
+
+    // C-8: Non-additive max (22, NOT 14+22=36) and 'candidates' unit (NOT 'pts')
+    expect(screen.getByText('+22')).toBeTruthy();
+    expect(screen.getByText('candidates')).toBeTruthy();
+    expect(screen.getByText(/Best single-amendment lift \(non-additive\)/i)).toBeTruthy();
+    expect(screen.queryByText('+36')).toBeNull();
+    expect(screen.getByText('-4.5')).toBeTruthy();
+    expect(screen.getByText('+2.0')).toBeTruthy();
+
+    // C-7: Second call in Apply All must receive updatedAfterFirst, NOT stale BASE_PROTOCOL
+    fireEvent.click(screen.getByRole('button', { name: /Apply All Recommended/i }));
+
+    await waitFor(() => {
+      expect(onApply).toHaveBeenCalledTimes(2);
+    });
+    expect(onApply).toHaveBeenNthCalledWith(1, 'AMD-01', PROPOSAL_AMD01, BASE_PROTOCOL);
+    expect(onApply).toHaveBeenNthCalledWith(2, 'AMD-03', PROPOSAL_AMD03, updatedAfterFirst);
   });
 });

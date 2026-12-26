@@ -893,13 +893,18 @@ export default function App() {
   );
 
   const handleApplyAmendment = useCallback(
-    async (amendmentId: string, approvedProposal?: ProtocolAmendmentProposal) => {
-      if (!protocol) return;
+    async (
+      amendmentId: string,
+      approvedProposal?: ProtocolAmendmentProposal,
+      baseProtocolOverride?: ClinicalProtocol
+    ): Promise<ClinicalProtocol | void> => {
+      const targetProtocol = baseProtocolOverride ?? protocol;
+      if (!targetProtocol) return;
       const updatedProtocol = await apiFetchJson<ClinicalProtocol>('/api/v1/optimizer/apply-amendment', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          protocol,
+          protocol: targetProtocol,
           amendment_id: amendmentId,
           ...(approvedProposal ? { approved_proposal: approvedProposal } : {}),
         }),
@@ -910,6 +915,7 @@ export default function App() {
       await handleProtocolLoaded(updatedProtocol, { preserveAmendments: true });
       // Backend /optimizer/apply-amendment records the canonical SHA-256 audit log; refresh it here
       await fetchAuditData();
+      return updatedProtocol;
     },
     [protocol, getAuthHeaders, handleSessionExpired, handleProtocolLoaded, fetchAuditData]
   );

@@ -5,6 +5,7 @@ Never logs raw reset tokens, API keys, or SMTP passwords.
 """
 from __future__ import annotations
 
+import html
 import logging
 import smtplib
 from email.message import EmailMessage
@@ -53,10 +54,13 @@ def _build_email_bodies(reset_token: str) -> tuple[str, str, str]:
         f"Or enter this single-use reset token in the recovery form:\n{reset_token}\n\n"
         "If you did not request this reset, you may safely ignore this email."
     )
+    safe_url = html.escape(reset_url, quote=True)
+    safe_token = html.escape(reset_token, quote=True)
+    safe_ttl = html.escape(str(ttl), quote=True)
     html_body = (
         "<p>You requested a password reset for your <strong>ProtocolShield</strong> account.</p>"
-        f"<p><a href=\"{reset_url}\">Reset your password</a> (expires in {ttl} minutes).</p>"
-        f"<p>Single-use token: <code>{reset_token}</code></p>"
+        f"<p><a href=\"{safe_url}\">Reset your password</a> (expires in {safe_ttl} minutes).</p>"
+        f"<p>Single-use token: <code>{safe_token}</code></p>"
         "<p>If you did not request this reset, you may safely ignore this email.</p>"
     )
     return subject, text_body, html_body

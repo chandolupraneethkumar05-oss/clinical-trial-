@@ -405,6 +405,7 @@ async def signin(payload: SignInRequest):
     """Authenticates credentials against Bcrypt (with legacy SHA-256 upgrade) and returns signed JWT."""
     seed_default_users_if_empty()
     conn = db_client.get_connection()
+    failed_audit_payload: Optional[tuple[str, str, str, Optional[str], str]] = None
     try:
         clean_email = payload.email.strip().lower()
         user_row = conn.execute(
@@ -413,53 +414,79 @@ async def signin(payload: SignInRequest):
         ).fetchone()
 
         if not user_row:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid work email or password."
+            failed_audit_payload = (
+                "anonymous",
+                clean_email,
+                "anonymous",
+                None,
+                f"Failed signin attempt (unknown account) for {clean_email}.",
             )
+        else:
+            user_id, name, email, stored_hash, role, org, provider = user_row[:7]
+            user_token_version = user_row[7] if len(user_row) > 7 and user_row[7] is not None else 1
+            is_valid, needs_rehash = verify_password(payload.password, stored_hash)
 
-        user_id, name, email, stored_hash, role, org, provider = user_row[:7]
-        user_token_version = user_row[7] if len(user_row) > 7 and user_row[7] is not None else 1
-        is_valid, needs_rehash = verify_password(payload.password, stored_hash)
+            if not is_valid:
+                failed_audit_payload = (
+                    user_id,
+                    name or clean_email,
+                    (role or ROLE_PATIENT).lower().strip(),
+                    user_id,
+                    f"Failed signin attempt (invalid password) for {clean_email}.",
+                )
+            else:
+                # Transparently upgrade legacy SHA-256 hashes to Bcrypt upon successful authentication
+                if needs_rehash:
+                    new_hash = hash_password(payload.password)
+                    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
 
-        if not is_valid:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid work email or password."
-            )
+                user_role = (role or ROLE_PATIENT).lower().strip()
+                _assert_expected_role(user_role, payload.expected_role)
+                user_obj = AuthUserResponse(
+                    id=user_id,
+                    name=name,
+                    email=email,
+                    role=user_role,
+                    organization=org,
+                    provider=provider or "email"
+                )
 
-        # Transparently upgrade legacy SHA-256 hashes to Bcrypt upon successful authentication
-        if needs_rehash:
-            new_hash = hash_password(payload.password)
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+                token = create_access_token({
+                    "sub": user_id,
+                    "email": email,
+                    "name": name,
+                    "role": user_role,
+                    "token_version": user_token_version
+                })
 
-        user_role = (role or ROLE_PATIENT).lower().strip()
-        _assert_expected_role(user_role, payload.expected_role)
-        user_obj = AuthUserResponse(
-            id=user_id,
-            name=name,
-            email=email,
-            role=user_role,
-            organization=org,
-            provider=provider or "email"
-        )
-
-        token = create_access_token({
-            "sub": user_id,
-            "email": email,
-            "name": name,
-            "role": user_role,
-            "token_version": user_token_version
-        })
-
-        return AuthResponse(
-            success=True,
-            user=user_obj,
-            token=token,
-            message="Institutional authentication verified."
-        )
+                return AuthResponse(
+                    success=True,
+                    user=user_obj,
+                    token=token,
+                    message="Institutional authentication verified."
+                )
     finally:
         conn.close()
+
+    if failed_audit_payload is not None:
+        uid, uname, urole, rid, details = failed_audit_payload
+        try:
+            from app.api.routes_audit import record_audit_event
+            record_audit_event(
+                user_id=uid,
+                user_name=uname,
+                user_role=urole,
+                action="AUTH_SIGNIN_FAILED",
+                resource_type="AUTH",
+                resource_id=rid,
+                details=details,
+            )
+        except Exception:
+            logger.warning("Failed to record audit event for failed signin")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid work email or password."
+        )
 
 
 @router.post(
@@ -586,6 +613,20 @@ async def forgot_password_reset(payload: ForgotPasswordResetRequest):
         )
         # Atomically mark this token and all outstanding reset tokens for this user as consumed
         conn.execute("UPDATE password_resets SET used = TRUE WHERE lower(email) = ?", (email.lower(),))
+
+    try:
+        from app.api.routes_audit import record_audit_event
+        record_audit_event(
+            user_id="password-reset",
+            user_name=email.lower(),
+            user_role="system",
+            action="AUTH_PASSWORD_RESET_COMPLETED",
+            resource_type="AUTH",
+            resource_id=None,
+            details=f"Password reset completed and prior sessions revoked for {email.lower()}.",
+        )
+    except Exception:
+        logger.warning("Failed to record audit event for completed password reset")
 
     return {
         "success": True,

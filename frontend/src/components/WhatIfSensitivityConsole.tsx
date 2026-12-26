@@ -46,8 +46,18 @@ function getBaselineFromProtocol(protocol: ClinicalProtocol) {
   const filters = protocol.eligibility?.structured_filters ?? {};
   const explicitMinEgfr = typeof filters.min_egfr === 'number' ? filters.min_egfr : null;
   const explicitMaxEcog = typeof filters.max_ecog === 'number' ? filters.max_ecog : null;
-  const explicitMaxBilirubin =
+  const explicitMaxBilirubinMgDl =
     typeof filters.max_total_bilirubin === 'number' ? filters.max_total_bilirubin : null;
+  const explicitMaxBilirubinMultiplier =
+    typeof filters.max_total_bilirubin_multiplier === 'number'
+      ? filters.max_total_bilirubin_multiplier
+      : null;
+  const explicitMaxBilirubin =
+    explicitMaxBilirubinMgDl !== null
+      ? explicitMaxBilirubinMgDl
+      : explicitMaxBilirubinMultiplier !== null
+      ? Math.round(explicitMaxBilirubinMultiplier * 1.2 * 10) / 10
+      : null;
   const explicitAllowStableBrainMets =
     typeof filters.allow_stable_brain_mets === 'boolean' ? filters.allow_stable_brain_mets : null;
   const explicitMaxPriorLines =
@@ -152,6 +162,7 @@ export const WhatIfSensitivityConsole: FC<WhatIfSensitivityConsoleProps> = ({
           max_ecog: sliders.maxEcog,
           min_egfr: sliders.minEgfr,
           max_total_bilirubin: sliders.maxBilirubin,
+          max_total_bilirubin_multiplier: null,
           max_prior_lines: sliders.maxPriorLines,
           allow_stable_brain_mets: sliders.allowStableBrainMets,
         };
