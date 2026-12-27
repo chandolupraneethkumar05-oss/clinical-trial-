@@ -151,9 +151,8 @@ def _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset: bool = True):
                     "skipping reset during verification to preserve tamper evidence."
                 )
                 return
-            placeholders = ", ".join("?" for _ in CANONICAL_SEED_IDS)
             non_seed_count = conn.execute(
-                f"SELECT count(*) FROM audit_logs WHERE id NOT IN ({placeholders})",
+                "SELECT count(*) FROM audit_logs WHERE id NOT IN (?, ?, ?, ?, ?)",
                 CANONICAL_SEED_IDS,
             ).fetchone()[0]
             if non_seed_count > 0:
@@ -164,7 +163,7 @@ def _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset: bool = True):
                 )
                 return
             conn.execute(
-                f"DELETE FROM audit_logs WHERE id IN ({placeholders})",
+                "DELETE FROM audit_logs WHERE id IN (?, ?, ?, ?, ?)",
                 CANONICAL_SEED_IDS,
             )
         prev_hash = GENESIS_HASH
@@ -373,38 +372,81 @@ async def get_audit_logs(
     conn = db_client.get_connection()
     try:
         _seed_audit_logs_if_empty(conn, allow_legacy_seed_reset=False)
-        where_clauses: list[str] = []
-        params: list[Any] = []
-        if event_type and event_type.strip():
-            where_clauses.append("action = ?")
-            params.append(event_type.strip())
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        action_filter = event_type.strip() if event_type and event_type.strip() else None
         if limit is not None:
-            sql = f"""
-                SELECT id, ts_str, action, user_name, details, previous_hash, verification_hash
-                FROM (
-                    SELECT id, CAST(timestamp AS VARCHAR) AS ts_str, action, user_name, details,
-                           previous_hash, verification_hash,
-                           COALESCE(chain_seq, 0) AS _seq, timestamp AS _ts
+            if action_filter:
+                rows = conn.execute(
+                    """
+                    SELECT id, ts_str, action, user_name, details, previous_hash, verification_hash
+                    FROM (
+                        SELECT id, CAST(timestamp AS VARCHAR) AS ts_str, action, user_name, details,
+                               previous_hash, verification_hash,
+                               COALESCE(chain_seq, 0) AS _seq, timestamp AS _ts
+                        FROM audit_logs
+                        WHERE action = ?
+                        ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
+                        LIMIT ? OFFSET ?
+                    ) recent_page
+                    ORDER BY _seq ASC, _ts ASC, id ASC
+                    """,
+                    (action_filter, limit, offset),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, ts_str, action, user_name, details, previous_hash, verification_hash
+                    FROM (
+                        SELECT id, CAST(timestamp AS VARCHAR) AS ts_str, action, user_name, details,
+                               previous_hash, verification_hash,
+                               COALESCE(chain_seq, 0) AS _seq, timestamp AS _ts
+                        FROM audit_logs
+                        ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
+                        LIMIT ? OFFSET ?
+                    ) recent_page
+                    ORDER BY _seq ASC, _ts ASC, id ASC
+                    """,
+                    (limit, offset),
+                ).fetchall()
+        elif action_filter:
+            if offset > 0:
+                rows = conn.execute(
+                    """
+                    SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
                     FROM audit_logs
-                    {where_sql}
-                    ORDER BY COALESCE(chain_seq, 0) DESC, timestamp DESC, id DESC
-                    LIMIT ? OFFSET ?
-                ) recent_page
-                ORDER BY _seq ASC, _ts ASC, id ASC
-            """
-            params.extend([limit, offset])
-        else:
-            sql = f"""
+                    WHERE action = ?
+                    ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
+                    OFFSET ?
+                    """,
+                    (action_filter, offset),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
+                    FROM audit_logs
+                    WHERE action = ?
+                    ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
+                    """,
+                    (action_filter,),
+                ).fetchall()
+        elif offset > 0:
+            rows = conn.execute(
+                """
                 SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
                 FROM audit_logs
-                {where_sql}
                 ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
-            """
-            if offset > 0:
-                sql += " OFFSET ?"
-                params.append(offset)
-        rows = conn.execute(sql, params).fetchall()
+                OFFSET ?
+                """,
+                (offset,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, CAST(timestamp AS VARCHAR), action, user_name, details, previous_hash, verification_hash
+                FROM audit_logs
+                ORDER BY COALESCE(chain_seq, 0) ASC, timestamp ASC, id ASC
+                """
+            ).fetchall()
 
         events = []
         for r in rows:

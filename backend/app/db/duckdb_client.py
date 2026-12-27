@@ -315,15 +315,15 @@ class DuckDBClient:
         Verifies DuckDB connectivity and core schema table availability.
         Returns (is_healthy, patient_count).
         """
-        required_tables = (
-            "patients",
-            "users",
-            "password_resets",
-            "token_blacklist",
-            "audit_logs",
-            "uploaded_protocols",
-            "patient_interests",
-            "patient_screenings",
+        table_probes = (
+            "SELECT 1 FROM patients LIMIT 1",
+            "SELECT 1 FROM users LIMIT 1",
+            "SELECT 1 FROM password_resets LIMIT 1",
+            "SELECT 1 FROM token_blacklist LIMIT 1",
+            "SELECT 1 FROM audit_logs LIMIT 1",
+            "SELECT 1 FROM uploaded_protocols LIMIT 1",
+            "SELECT 1 FROM patient_interests LIMIT 1",
+            "SELECT 1 FROM patient_screenings LIMIT 1",
         )
         conn = self.get_connection()
         try:
@@ -331,8 +331,8 @@ class DuckDBClient:
             if not ping or ping[0] != 1:
                 return False, 0
             if verify_tables:
-                for tbl in required_tables:
-                    conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchall()
+                for probe_sql in table_probes:
+                    conn.execute(probe_sql).fetchall()
             row = conn.execute("SELECT count(*) FROM patients").fetchone()
             return True, int(row[0]) if row else 0
         except Exception:

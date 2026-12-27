@@ -10,7 +10,7 @@ Generates standards-aligned exports from a digitized ClinicalTrialProtocol:
 """
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosec B405 - used strictly for XML generation/serialization, never parsing
 from datetime import datetime, timezone
 from typing import Any
 
