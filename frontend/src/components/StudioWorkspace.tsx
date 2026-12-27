@@ -279,6 +279,7 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch(apiUrl('/api/v1/protocol/export-dossier'), {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           protocol,
@@ -308,6 +309,35 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
       setExportPdfError(err instanceof Error ? err.message : 'Unable to download PDF dossier.');
     } finally {
       setExportPdfLoading(false);
+    }
+  };
+
+  const handleDownloadStandardExport = async (standard: 'usdm' | 'fhir' | 'odm') => {
+    setExportPdfError(null);
+    try {
+      const headers: Record<string, string> = {};
+      const token = getStoredAuthToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(
+        apiUrl(`/api/v1/protocol/${encodeURIComponent(protocol.protocol_id)}/export/${standard}`),
+        { credentials: 'include', headers }
+      );
+      if (!res.ok) {
+        const errData = await parseJsonSafe(res);
+        throw new Error(extractApiErrorMessage(errData, `Failed to export ${standard.toUpperCase()} (HTTP ${res.status}).`));
+      }
+      const blob = await res.blob();
+      const ext = standard === 'odm' ? 'xml' : 'json';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${protocol.protocol_id || 'protocol'}_${standard}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setExportPdfError(err instanceof Error ? err.message : `Unable to export ${standard.toUpperCase()}.`);
     }
   };
 
@@ -1376,6 +1406,35 @@ export const StudioWorkspace: FC<StudioWorkspaceProps> = ({
               <p className="text-charcoal-600 text-[11px] leading-relaxed">
                 This dossier compiles the schedule of assessments deconstruction, synthetic DuckDB funnel yields, applied amendments, and PBI analytics into a downloadable PDF or JSON snapshot.
               </p>
+
+              <div className="pt-2 border-t border-linen-200 space-y-2">
+                <span className="text-[10px] font-sans uppercase tracking-[0.12em] text-charcoal-500 block font-light">
+                  Clinical Standards Interoperability Exports
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadStandardExport('usdm')}
+                    className="px-3 py-1.5 text-[11px] font-light rounded-full border border-linen-300 bg-linen-50 text-charcoal-700 hover:bg-linen-200 transition-colors cursor-pointer"
+                  >
+                    CDISC USDM (JSON)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadStandardExport('fhir')}
+                    className="px-3 py-1.5 text-[11px] font-light rounded-full border border-linen-300 bg-linen-50 text-charcoal-700 hover:bg-linen-200 transition-colors cursor-pointer"
+                  >
+                    HL7 FHIR R4 (Bundle)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadStandardExport('odm')}
+                    className="px-3 py-1.5 text-[11px] font-light rounded-full border border-linen-300 bg-linen-50 text-charcoal-700 hover:bg-linen-200 transition-colors cursor-pointer"
+                  >
+                    CDISC ODM (XML)
+                  </button>
+                </div>
+              </div>
 
               {exportPdfError && (
                 <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 font-mono text-[11px]">

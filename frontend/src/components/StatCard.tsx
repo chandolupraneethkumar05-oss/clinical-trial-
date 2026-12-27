@@ -54,21 +54,23 @@ export const StatCard: FC<StatCardProps> = ({
   const styles = getVariantStyles();
 
   return (
-    <div className={`rounded-2xl border ${styles.border} ${styles.bg} p-5 shadow-xs transition-all duration-200 hover:shadow-md hover:-translate-y-0.5 group`}>
-      <div className="flex items-center justify-between">
-        <span className="text-[11px] font-mono uppercase tracking-wider text-charcoal-500 font-semibold">{label}</span>
-        <div className={`p-2 rounded-xl ${styles.iconBg} transition-transform duration-200 group-hover:scale-105`}>
-          <Icon className="h-4 w-4" />
+    <div className={`relative overflow-hidden rounded-2xl border ${styles.border} ${styles.bg} p-5 transition-all duration-200 hover:shadow-md hover:-translate-y-0.5 group`}>
+      <div className="flex items-start justify-between gap-3">
+        <span className="text-[11px] font-sans uppercase tracking-[0.1em] text-charcoal-500 font-normal leading-snug">
+          {label}
+        </span>
+        <div className={`p-2 rounded-xl ${styles.iconBg} transition-transform duration-200 group-hover:scale-105 shrink-0`}>
+          <Icon className="h-3.5 w-3.5 stroke-[1.6]" />
         </div>
       </div>
-      <div className="mt-3 flex items-baseline space-x-1.5">
-        <span className={`font-serif text-3xl font-bold tracking-tight ${styles.accent} tabular-nums`}>
+      <div className="mt-3.5 flex items-baseline space-x-1.5">
+        <span className={`font-serif text-3xl sm:text-[34px] font-light tracking-tight ${styles.accent} tabular-nums leading-none`}>
           {value}
         </span>
-        {unit && <span className="text-xs font-mono font-medium text-charcoal-500">{unit}</span>}
+        {unit && <span className="text-xs font-sans font-light text-charcoal-500">{unit}</span>}
       </div>
       {subtext && (
-        <p className="mt-2 text-[11px] text-charcoal-500 line-clamp-1 font-mono leading-relaxed">{subtext}</p>
+        <p className="mt-2.5 text-[11px] font-sans font-light text-charcoal-500 line-clamp-1 leading-relaxed">{subtext}</p>
       )}
     </div>
   );

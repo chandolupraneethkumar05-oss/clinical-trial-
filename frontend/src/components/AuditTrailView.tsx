@@ -12,6 +12,7 @@ import {
   Lock,
   XCircle
 } from 'lucide-react';
+import { apiUrl, getStoredAuthToken } from '../lib/api';
 import type {
   AuditEvent,
   AuditVerificationStatus,
@@ -60,6 +61,38 @@ export const AuditTrailView: FC<AuditTrailViewProps> = ({
   onPromoteUser,
 }) => {
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+  const [exportFormatLoading, setExportFormatLoading] = useState<'json' | 'csv' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const handleSignedAuditExport = async (format: 'json' | 'csv') => {
+    setExportFormatLoading(format);
+    setExportError(null);
+    try {
+      const headers: Record<string, string> = {};
+      const token = getStoredAuthToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(apiUrl(`/api/v1/audit/export?format=${format}`), {
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) {
+        throw new Error(`Audit export failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `protocolshield_audit_trail.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setExportError(err instanceof Error ? err.message : 'Unable to export audit trail.');
+    } finally {
+      setExportFormatLoading(null);
+    }
+  };
 
   const copyToClipboard = (hash: string) => {
     navigator.clipboard.writeText(hash);
@@ -125,15 +158,46 @@ export const AuditTrailView: FC<AuditTrailViewProps> = ({
             </button>
           )}
 
+          {!isDemoMode && (
+            <>
+              <button
+                type="button"
+                disabled={exportFormatLoading !== null}
+                onClick={() => void handleSignedAuditExport('json')}
+                className="inline-flex items-center space-x-1 px-3 py-1.5 text-xs font-light rounded-full border border-linen-300 bg-white text-charcoal-700 hover:bg-linen-100 transition-colors disabled:opacity-50 cursor-pointer"
+                title="Download signed JSON audit export with SHA-256 digest"
+              >
+                <Download className="h-3 w-3 text-charcoal-500" />
+                <span>{exportFormatLoading === 'json' ? 'Exporting…' : 'JSON'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={exportFormatLoading !== null}
+                onClick={() => void handleSignedAuditExport('csv')}
+                className="inline-flex items-center space-x-1 px-3 py-1.5 text-xs font-light rounded-full border border-linen-300 bg-white text-charcoal-700 hover:bg-linen-100 transition-colors disabled:opacity-50 cursor-pointer"
+                title="Download signed CSV audit export with SHA-256 digest header"
+              >
+                <Download className="h-3 w-3 text-charcoal-500" />
+                <span>{exportFormatLoading === 'csv' ? 'Exporting…' : 'CSV'}</span>
+              </button>
+            </>
+          )}
+
           <button 
             onClick={() => window.print()}
-            className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-full border border-linen-300 bg-white text-charcoal-700 hover:bg-linen-100 transition-colors shadow-2xs cursor-pointer"
+            className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-normal rounded-full border border-linen-300 bg-white text-charcoal-700 hover:bg-linen-100 transition-colors shadow-2xs cursor-pointer"
           >
             <Download className="h-3.5 w-3.5 text-terracotta-600" />
             <span>Export Certificate</span>
           </button>
         </div>
       </div>
+
+      {exportError && (
+        <div className="px-4 py-2 bg-red-50 border-b border-red-200 text-[11px] font-light text-red-700">
+          {exportError}
+        </div>
+      )}
 
       {/* ── Demo Mode Warning Notice ────────────────────────────────────────── */}
       {isDemoMode && (

@@ -1,18 +1,79 @@
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..500;1,9..144,300..500&family=Inter:wght@200;300;400;500&family=JetBrains+Mono:wght@300;400;500&display=swap');
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --ps-surface-canvas: #f7f8fa;
+    --ps-surface-card: #ffffff;
+    --ps-border-hairline: #e6e8ec;
+    --ps-ink-primary: #1c2430;
+    --ps-ink-secondary: #4f5b6b;
+    --ps-ink-muted: #737f8e;
+  }
+
+  html {
+    font-weight: 300;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
   body {
-    @apply bg-linen-100 text-charcoal-900 font-sans antialiased selection:bg-terracotta-100 selection:text-terracotta-700;
+    background-color: var(--ps-surface-canvas);
+    color: var(--ps-ink-primary);
+    @apply font-sans font-light antialiased selection:bg-terracotta-100 selection:text-terracotta-700;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    letter-spacing: 0.005em;
+    line-height: 1.58;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-weight: 300;
+    letter-spacing: -0.02em;
+  }
+
+  strong, b, th {
+    font-weight: 500;
+  }
+
+  button, input, select, textarea {
+    font-weight: 400;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* ── Global Light-Weight Typography Harmony (Medidata / Trialibre / OpenClinica inspired) ── */
+@layer utilities {
+  .font-medium {
+    font-weight: 400;
+  }
+  .font-semibold {
+    font-weight: 400;
+  }
+  .font-bold {
+    font-weight: 500;
+  }
+  .font-extrabold,
+  .font-black {
+    font-weight: 500;
+  }
+}
+
+/* Refine card borders and subtle clinical elevation without changing component structure */
+.shadow-xs,
+.shadow-2xs {
+  box-shadow: 0 1px 2px rgba(28, 36, 48, 0.03), 0 0 0 1px rgba(230, 232, 236, 0.45);
+}
+
+.shadow-md,
+.shadow-lg {
+  box-shadow: 0 6px 20px -6px rgba(28, 36, 48, 0.08), 0 1px 3px rgba(28, 36, 48, 0.04);
 }
 
 @keyframes tour-pop-in {
