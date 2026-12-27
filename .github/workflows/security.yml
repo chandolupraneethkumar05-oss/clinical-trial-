@@ -41,8 +41,11 @@ jobs:
       - name: Scan Python dependencies for known vulnerabilities (pip-audit)
         run: |
           mkdir -p security-reports
-          pip-audit -r backend/requirements.txt --format json --output security-reports/pip-audit.json || PIP_AUDIT_EXIT=$?
-          pip-audit -r backend/requirements.txt
+          # Temporary ignore: GHSA-rr9w-vmjp-9cg9 affects pillow<=13.0.0 (transitive via pdfplumber,
+          # ImageMath module is not used by ProtocolShield) and no fixed PyPI release exists yet.
+          # Remove this flag once Pillow publishes a patched version > 13.0.0.
+          pip-audit -r backend/requirements.txt --ignore-vuln GHSA-rr9w-vmjp-9cg9 --format json --output security-reports/pip-audit.json || PIP_AUDIT_EXIT=$?
+          pip-audit -r backend/requirements.txt --ignore-vuln GHSA-rr9w-vmjp-9cg9
           exit "${PIP_AUDIT_EXIT:-0}"
 
       - name: Run Bandit SAST on backend/app
